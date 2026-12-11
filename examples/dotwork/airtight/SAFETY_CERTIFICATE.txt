@@ -1,0 +1,41 @@
+================================================================================
+🛡️  PLAIN-ENGLISH SAFETY CERTIFICATE — DOTWORK
+    Compiled mechanically from: app.airlock (cannot drift from binary)
+================================================================================
+
+1. FRONTEND & WIRE PRIVACY (Stripped at Compile Time + Redacted on Server Wire)
+   ✓ RoomMeta.invite_token_hash (@visibility(secret)) — sealed in Secret<T>; PHYSICALLY ABSENT from TypeScript SDK, wire DTOs, and Postgres API views.
+   ✓ RoomMeta.owner_email (@visibility(owner)) — redacted to None on server wire for all non-owners/non-admins.
+   ✓ CanvasReplica (@consistency(replicated_read)) — ReadOnly<T> on server & readonly in frontend SDK.
+
+2. CROSS-NETWORK BOUNDARIES & SSRF WALLS (Enforced by src/wire.rs + WASI Sandbox)
+   ✓ zone studio_ui  trust=untrusted      auth=session       egress=denied replay=120s
+   ✓ zone sync_peer  trust=internal_peer  auth=mtls          egress=denied replay=60s
+   ✓ zone render_gpu trust=internal_peer  auth=mtls          egress=denied replay=60s
+
+3. WHO CAN DO WHAT (Exhaustively Proven Across All Abstract Worlds + Postgres RLS)
+   ✓ CommitDocRev         → AUTHENTICATED-MEMBER (24/24 worlds, 0 violations)
+   ✓ CloseRoom            → OWNER-OR-PRIVILEGED-ONLY (24/24 worlds, 0 violations)
+   ✓ AcquireLease         → AUTHENTICATED-MEMBER (24/24 worlds, 0 violations)
+   ✓ ReleaseLease         → OWNER-OR-PRIVILEGED-ONLY (24/24 worlds, 0 violations)
+   ✓ LaunchShotgun        → OWNER-OR-PRIVILEGED-ONLY (24/24 worlds, 0 violations)
+   ✓ ForceExpireLease     → PRIVILEGED-ROLE-ONLY (24/24 worlds, 0 violations)
+
+4. MATHEMATICAL SAFETY INVARIANTS (Postgres CHECK + Pre-Commit Guard + Kani)
+   ✓ MonotonicLeaseEpoch: (lease_epoch >= 0)
+   ✓ BoundedShotgunCandidates: (candidate_count <= 16)
+   ✓ CommittedShotgunHasCandidates: (NOT ((shotgun_coord_state = 'Committed')) OR (candidate_count > 0))
+
+5. OUTBOUND CAPABILITIES & SPEND/RATE CAPS
+   ✓ RenderPreviewFrame (zone=render_gpu, rate<=30/60s)
+   ✓ RunShotgunBatch (zone=sync_peer, rate<=5/60s)
+   ✓ BroadcastCanvasPatch (client-visible push)
+   ✗ Raw sockets, filesystem, shell, env vars: PHYSICALLY ABSENT from WASI sandbox.
+
+6. IRREVERSIBLE TERMINAL STATES
+   ✓ RoomLifecycle.Closed, ShotgunCoord.Committed
+
+================================================================================
+🚨 ADVERSARIAL RED-TEAM GATE (0 spec findings)
+================================================================================
+   ✅ 0 RED-TEAM FINDINGS — ALL SECURITY, FRONTEND & NETWORK WALLS VERIFIED!

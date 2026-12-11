@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "app": "dotwork",
+  "schema_hash": "0x6a82d71845e6b421",
+  "source_sha256": "5ee522b79a0efd17b3f94e557ffba8879e73d1b9bcf4f8618c75135defd40634",
+  "approved_at": "2026-12-11T02:57:36.699Z",
+  "red_team_findings": 0,
+  "policy_proofs": [
+    {
+      "command": "CommitDocRev",
+      "classification": "AUTHENTICATED-MEMBER",
+      "worlds": 24
+    },
+    {
+      "command": "CloseRoom",
+      "classification": "OWNER-OR-PRIVILEGED-ONLY",
+      "worlds": 24
+    },
+    {
+      "command": "AcquireLease",
+      "classification": "AUTHENTICATED-MEMBER",
+      "worlds": 24
+    },
+    {
+      "command": "ReleaseLease",
+      "classification": "OWNER-OR-PRIVILEGED-ONLY",
+      "worlds": 24
+    },
+    {
+      "command": "LaunchShotgun",
+      "classification": "OWNER-OR-PRIVILEGED-ONLY",
+      "worlds": 24
+    },
+    {
+      "command": "ForceExpireLease",
+      "classification": "PRIVILEGED-ROLE-ONLY",
+      "worlds": 24
+    }
+  ],
+  "topology_source": "// Dotwork — Hardened v1.0 Collaborative Studio, Leases, History & Shotgun Coordination\n// Covers: Room sessions (@secret invite_token, @owner invitee_email), exclusive Edit Leases,\n//         Read-only Canvas Replica (@consistency(replicated_read)), and Shotgun eval peer coordination.\n\nnetwork {\n  zone studio_ui  { trust: untrusted,     auth: session, replay_window_s: 120 }\n  zone sync_peer  { trust: internal_peer, auth: mtls,    replay_window_s: 60 }\n  zone render_gpu { trust: internal_peer, auth: mtls,    replay_window_s: 60 }\n}\n\ntype Role = enum { Owner, Editor, Viewer }\ntype DotworkErr = enum { LeaseHeldByOther, StaleRev, InvalidSnapshot, RoomClosed, ShotgunBusy }\n\nactor { id: string, role: Role }\n\n@consistency(authoritative)\ncomponent RoomMeta {\n  owner_id: string,\n  is_private: bool,\n  @visibility(secret) invite_token_hash: string,\n  @visibility(owner) owner_email: string,\n  active_rev: u64\n}\n\n@consistency(replicated_read)\ncomponent CanvasReplica {\n  rendered_rev: u64,\n  frame_checksum: u64\n}\n\n@consistency(authoritative)\ncomponent LeaseState {\n  room_id: Id<Room>,\n  holder_id: string,\n  lease_epoch: u64\n}\n\n@consistency(authoritative)\ncomponent ShotgunJob {\n  room_id: Id<Room>,\n  owner_id: string,\n  base_rev: u64,\n  candidate_count: u32\n}\n\nentity Room    { required: [RoomMeta, CanvasReplica], optional: [] }\nentity Lease   { required: [LeaseState], optional: [] }\nentity Shotgun { required: [ShotgunJob], optional: [] }\n\n@zone(studio_ui) @rate_limit(60, 60)\ncommand CommitDocRev(room_id: Id<Room>, expected_rev: u64) -> Result<bool, DotworkErr>\n@zone(studio_ui)\ncommand CloseRoom(room_id: Id<Room>) -> Result<bool, DotworkErr>\n@zone(studio_ui)\ncommand AcquireLease(lease_id: Id<Lease>) -> Result<bool, DotworkErr>\n@zone(studio_ui)\ncommand ReleaseLease(lease_id: Id<Lease>) -> Result<bool, DotworkErr>\n@zone(studio_ui)\ncommand LaunchShotgun(shotgun_id: Id<Shotgun>, candidates: u32) -> Result<bool, DotworkErr>\n@zone(sync_peer)\ncommand ForceExpireLease(lease_id: Id<Lease>) -> Result<bool, DotworkErr>\n\npolicy command CommitDocRev     { authority: server, allow(actor, cmd) => get(Room, cmd.room_id) != null && (actor.role == Role.Owner || actor.role == Role.Editor) }\npolicy command CloseRoom        { authority: server, allow(actor, cmd) => get(Room, cmd.room_id) != null && (actor.role == Role.Owner || actor.id == get(Room, cmd.room_id).RoomMeta.owner_id) }\npolicy command AcquireLease     { authority: server, allow(actor, cmd) => get(Lease, cmd.lease_id) != null && (actor.role == Role.Owner || actor.role == Role.Editor) }\npolicy command ReleaseLease     { authority: server, allow(actor, cmd) => get(Lease, cmd.lease_id) != null && (actor.role == Role.Owner || actor.id == get(Lease, cmd.lease_id).LeaseState.holder_id) }\npolicy command LaunchShotgun    { authority: server, allow(actor, cmd) => get(Shotgun, cmd.shotgun_id) != null && (actor.role == Role.Owner || actor.id == get(Shotgun, cmd.shotgun_id).ShotgunJob.owner_id) }\npolicy command ForceExpireLease { authority: server, allow(actor, cmd) => actor.role == Role.Owner }\n\nevent FrameRendered(room_id: Id<Room>, rev: u64, checksum: u64)\nevent ShotgunScored(shotgun_id: Id<Shotgun>, rev: u64, passed: bool)\nevent ShotgunFailed(shotgun_id: Id<Shotgun>, rev: u64)\n\n@zone(render_gpu) @rate_limit(30, 60)\neffect RenderPreviewFrame(room_id: Id<Room>, rev: u64) -> event FrameRendered\n\n@zone(sync_peer) @rate_limit(5, 60)\neffect RunShotgunBatch(shotgun_id: Id<Shotgun>, candidates: u32) -> event ShotgunScored | ShotgunFailed\n\nclient_visible effect BroadcastCanvasPatch(room_id: Id<Room>, rev: u64, checksum: u64) -> fire_and_forget\n\nmachine RoomLifecycle on Room {\n  initial: Open\n  state Open {\n    on command CommitDocRev -> same emits [RenderPreviewFrame]\n    on event FrameRendered -> same emits [BroadcastCanvasPatch]\n    on command CloseRoom -> Closed\n  }\n  terminal state Closed {}\n}\n\nmachine EditLease on Lease {\n  initial: Free\n  state Free {\n    on command AcquireLease -> Held\n  }\n  state Held {\n    on command ReleaseLease -> Free\n    on command ForceExpireLease -> Free\n  }\n}\n\nmachine ShotgunCoord on Shotgun {\n  initial: Idle\n  state Idle | Aborted {\n    on command LaunchShotgun -> Running emits [RunShotgunBatch]\n  }\n  state Running {\n    on event ShotgunScored -> Committed | Aborted\n    on event ShotgunFailed -> Aborted\n  }\n  terminal state Committed {}\n}\n\ninvariant MonotonicLeaseEpoch { forall l in Lease { l.LeaseState.lease_epoch >= 0 } }\ninvariant BoundedShotgunCandidates { forall s in Shotgun { s.ShotgunJob.candidate_count <= 16 } }\ninvariant CommittedShotgunHasCandidates { forall s in Shotgun { !in_state(s, ShotgunCoord.Committed) || s.ShotgunJob.candidate_count > 0 } }\n",
+  "lock_digest": "03b9c36db28036dd3260edf448eb16b95aa7ce7e15465b252a64be4bab9c4203"
+}

@@ -1,0 +1,72 @@
+{
+  "world": "airlock:dotwork/dotwork-sandbox@1.0.0",
+  "fuel_per_command": 500000,
+  "max_linear_memory_bytes": 16777216,
+  "max_effects_per_transaction": 8,
+  "denied_wasi_interfaces": [
+    "wasi:sockets/*",
+    "wasi:filesystem/*",
+    "wasi:cli/environment",
+    "wasi:http/outgoing-handler"
+  ],
+  "network_zones": [
+    {
+      "name": "studio_ui",
+      "trust": "untrusted",
+      "auth": "session",
+      "egress": null,
+      "replay_window_s": 120
+    },
+    {
+      "name": "sync_peer",
+      "trust": "internal_peer",
+      "auth": "mtls",
+      "egress": null,
+      "replay_window_s": 60
+    },
+    {
+      "name": "render_gpu",
+      "trust": "internal_peer",
+      "auth": "mtls",
+      "egress": null,
+      "replay_window_s": 60
+    }
+  ],
+  "allowed_host_effects": [
+    {
+      "name": "RenderPreviewFrame",
+      "zone": "render_gpu",
+      "rate_limit": [
+        30,
+        60
+      ],
+      "budget_cap": null,
+      "client_visible": false,
+      "callback_events": [
+        "FrameRendered"
+      ]
+    },
+    {
+      "name": "RunShotgunBatch",
+      "zone": "sync_peer",
+      "rate_limit": [
+        5,
+        60
+      ],
+      "budget_cap": null,
+      "client_visible": false,
+      "callback_events": [
+        "ShotgunScored",
+        "ShotgunFailed"
+      ]
+    },
+    {
+      "name": "BroadcastCanvasPatch",
+      "zone": null,
+      "rate_limit": null,
+      "budget_cap": null,
+      "client_visible": true,
+      "callback_events": []
+    }
+  ]
+}

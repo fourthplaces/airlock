@@ -1,0 +1,42 @@
+// Paperclip (.pc) UI Skeleton for the Airlock + Omono "Try to Hack It" Trust Console
+// Pairs directly with generated `frontend/client_sdk.ts` (zero @secret fields exist in scope).
+
+tokens {
+  color bg          = #0b0f17
+  color panel       = #121826
+  color border      = #233047
+  color text        = #e6edf7
+  color muted       = #8fa3bf
+  color safe        = #22c55e
+  color danger      = #ef4444
+  color accent      = #38bdf8
+  radius card       = 12px
+  space pad         = 16px
+}
+
+public component TrustHeader {
+  render header(class: "airlock-header") {
+    div(class: "airlock-brand") {
+      span(class: "airlock-badge") { "AIRLOCK v1.0" }
+      h1 { "Airtight Security Console — Omono" }
+    }
+    div(class: "airlock-meta") {
+      slot status
+    }
+  }
+}
+
+public component AttackButton {
+  render button(class: "attack-btn") {
+    span(class: "attack-icon") { "🛡" }
+    slot label
+  }
+}
+
+public component ConsoleShell {
+  render main(class: "airlock-grid") {
+    section(class: "panel") { slot live_state }
+    section(class: "panel") { slot attack_lab }
+    section(class: "panel full") { slot safety_cert }
+  }
+}

@@ -1,0 +1,158 @@
+// Omono — Hardened v1.0 Security, Frontend & Cross-Network Topology
+// Covers: Accounts (@secret OTP, @owner phone_last4), Wallets (non-negative money),
+//         Private Spaces (@consistency(replicated_read) LiveView), Rollups (mTLS Rhizome peer + Twilio egress).
+
+network {
+  zone browser { trust: untrusted,     auth: session, replay_window_s: 300 }
+  zone rhizome { trust: internal_peer, auth: mtls,    replay_window_s: 60 }
+  zone twilio  { trust: external,      auth: none,    egress: "https://api.twilio.com", replay_window_s: 60 }
+}
+
+type Role = enum { Admin, Member }
+type OmonoErr = enum { InvalidOtp, AccountLocked, InsufficientFunds, InsufficientReserved, InvalidAmount, NoSources, StaleRev }
+
+actor { id: string, role: Role }
+
+@consistency(authoritative)
+component AccountAuth {
+  owner_id: string,
+  @visibility(owner) phone_last4: string,
+  @visibility(secret) otp_hash: string,
+  failed_attempts: u8,
+  challenge_seq: u64
+}
+
+@consistency(authoritative)
+component WalletBalance {
+  owner_id: string,
+  balance_cents: i64,
+  reserved_cents: i64
+}
+
+@consistency(authoritative)
+component SpaceMeta {
+  owner_id: string,
+  is_private: bool,
+  note_count: u32
+}
+
+@consistency(replicated_read)
+component LiveViewCache {
+  synced_rev: u64,
+  headline: string
+}
+
+@consistency(authoritative)
+component RollupMeta {
+  space_id: Id<Space>,
+  owner_id: string,
+  current_rev: u64,
+  source_count: u32
+}
+
+entity Account { required: [AccountAuth], optional: [] }
+entity Wallet  { required: [WalletBalance], optional: [] }
+entity Space   { required: [SpaceMeta, LiveViewCache], optional: [] }
+entity Rollup  { required: [RollupMeta], optional: [] }
+
+// Browser & Admin Commands
+@zone(browser)
+command RequestOtp(account_id: Id<Account>) -> Result<bool, OmonoErr>
+@zone(browser)
+command VerifyOtp(account_id: Id<Account>, code: string) -> Result<bool, OmonoErr>
+@zone(browser)
+command DepositFunds(wallet_id: Id<Wallet>, amount_cents: i64) -> Result<bool, OmonoErr>
+@zone(browser)
+command ReserveFunds(wallet_id: Id<Wallet>, amount_cents: i64) -> Result<bool, OmonoErr>
+@zone(rhizome)
+command CaptureFunds(wallet_id: Id<Wallet>, amount_cents: i64) -> Result<bool, OmonoErr>
+@zone(rhizome)
+command RefundFunds(wallet_id: Id<Wallet>, amount_cents: i64) -> Result<bool, OmonoErr>
+@zone(browser) @rate_limit(30, 60)
+command AddNote(space_id: Id<Space>, body: string) -> Result<bool, OmonoErr>
+@zone(browser)
+command TriggerRollup(rollup_id: Id<Rollup>, min_sources: u32) -> Result<bool, OmonoErr>
+@zone(browser)
+command MarkStale(rollup_id: Id<Rollup>) -> Result<bool, OmonoErr>
+
+policy command RequestOtp    { authority: server, allow(actor, cmd) => get(Account, cmd.account_id) != null && (actor.role == Role.Admin || actor.id == get(Account, cmd.account_id).AccountAuth.owner_id) }
+policy command VerifyOtp     { authority: server, allow(actor, cmd) => get(Account, cmd.account_id) != null && (actor.role == Role.Admin || actor.id == get(Account, cmd.account_id).AccountAuth.owner_id) }
+policy command DepositFunds  { authority: server, allow(actor, cmd) => get(Wallet, cmd.wallet_id) != null && (actor.role == Role.Admin || actor.id == get(Wallet, cmd.wallet_id).WalletBalance.owner_id) }
+policy command ReserveFunds  { authority: server, allow(actor, cmd) => get(Wallet, cmd.wallet_id) != null && (actor.role == Role.Admin || actor.id == get(Wallet, cmd.wallet_id).WalletBalance.owner_id) }
+policy command CaptureFunds  { authority: server, allow(actor, cmd) => actor.role == Role.Admin }
+policy command RefundFunds   { authority: server, allow(actor, cmd) => actor.role == Role.Admin }
+policy command AddNote       { authority: server, allow(actor, cmd) => get(Space, cmd.space_id) != null && (actor.role == Role.Admin || !get(Space, cmd.space_id).SpaceMeta.is_private || actor.id == get(Space, cmd.space_id).SpaceMeta.owner_id) }
+policy command TriggerRollup { authority: server, allow(actor, cmd) => get(Rollup, cmd.rollup_id) != null && (actor.role == Role.Admin || actor.id == get(Rollup, cmd.rollup_id).RollupMeta.owner_id) }
+policy command MarkStale     { authority: server, allow(actor, cmd) => get(Rollup, cmd.rollup_id) != null && (actor.role == Role.Admin || actor.id == get(Rollup, cmd.rollup_id).RollupMeta.owner_id) }
+
+// Async Events & Rate/Budget/Zone-Gated Effects
+event OtpSent(account_id: Id<Account>, seq: u64)
+event OtpSendErr(account_id: Id<Account>, seq: u64)
+event RhizomeOk(rollup_id: Id<Rollup>, rev: u64, sources: u32, headline: string)
+event RhizomeErr(rollup_id: Id<Rollup>, rev: u64)
+event LiveViewSynced(space_id: Id<Space>, rev: u64, headline: string)
+
+@zone(twilio) @rate_limit(3, 600) @budget_cap(5000, 86400)
+effect SendTwilioOtp(account_id: Id<Account>, seq: u64) -> event OtpSent | OtpSendErr
+
+@zone(rhizome) @rate_limit(10, 60)
+effect FetchRhizomeRollup(rollup_id: Id<Rollup>, rev: u64) -> event RhizomeOk | RhizomeErr
+
+client_visible effect PushLiveFrame(space_id: Id<Space>, rev: u64, headline: string) -> fire_and_forget
+
+machine AccountVerification on Account {
+  initial: Unverified
+  state Unverified {
+    on command RequestOtp -> ChallengeSent emits [SendTwilioOtp]
+  }
+  state ChallengeSent {
+    on event OtpSent -> same
+    on event OtpSendErr -> Unverified
+    on command VerifyOtp -> Verified | Locked | same
+  }
+  terminal state Verified {}
+  terminal state Locked {}
+}
+
+machine WalletLedger on Wallet {
+  initial: Idle
+  any state {
+    on command DepositFunds -> same
+  }
+  state Idle {
+    on command ReserveFunds -> HasReservations
+  }
+  state HasReservations {
+    on command ReserveFunds -> same
+    on command CaptureFunds -> Idle | same
+    on command RefundFunds -> Idle | same
+  }
+}
+
+machine SpaceSync on Space {
+  initial: Active
+  state Active {
+    on command AddNote -> same
+    on event LiveViewSynced -> same emits [PushLiveFrame]
+  }
+}
+
+machine RollupLifecycle on Rollup {
+  initial: Draft
+  state Draft | Stale | Failed {
+    on command TriggerRollup -> Generating emits [FetchRhizomeRollup]
+  }
+  state Generating {
+    on command TriggerRollup -> same emits [FetchRhizomeRollup]
+    on event RhizomeOk -> Ready | Failed | same emits [PushLiveFrame]
+    on event RhizomeErr -> Failed | same
+  }
+  state Ready {
+    on command MarkStale -> Stale
+    on command TriggerRollup -> Generating emits [FetchRhizomeRollup]
+  }
+}
+
+invariant NonNegativeWallets { forall w in Wallet { w.WalletBalance.balance_cents >= 0 && w.WalletBalance.reserved_cents >= 0 } }
+invariant BoundedOtpAttempts { forall a in Account { a.AccountAuth.failed_attempts <= 5 } }
+invariant ReadyRollupHasSources { forall r in Rollup { !in_state(r, RollupLifecycle.Ready) || r.RollupMeta.source_count > 0 } }

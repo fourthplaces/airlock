@@ -1,0 +1,110 @@
+// RootSignal — Hardened v1.0 Autonomous OSINT Research Pipeline (Scout -> Extraction -> Murmur)
+// Covers: SSRF-hardened web crawler egress (public_internet_no_private_ips), pinned LLM origin +
+//         strict spend cap, mTLS internal scout_worker commands (physically hidden from frontend SDK!),
+//         @secret proxy tokens, and read-only public Murmur feed projection.
+
+network {
+  zone operator_ui  { trust: untrusted,     auth: session, replay_window_s: 300 }
+  zone scout_worker { trust: internal_peer, auth: mtls,    replay_window_s: 60 }
+  zone web_crawler  { trust: external,      auth: none,    egress: public_internet_no_private_ips, replay_window_s: 60 }
+  zone llm_api      { trust: external,      auth: none,    egress: "https://api.anthropic.com",    replay_window_s: 60 }
+}
+
+type Role = enum { Admin, ScoutWorker, Analyst, Reader }
+type RsErr = enum { BudgetExceeded, TooManyPages, InvalidUrl, AlreadyReviewed, UnauthorizedWorker }
+
+actor { id: string, role: Role }
+
+@consistency(authoritative)
+component ScoutMission {
+  owner_id: string,
+  @visibility(secret) proxy_auth_token: string,
+  @visibility(owner) operator_notes: string,
+  spent_cents: i64,
+  max_budget_cents: i64,
+  pages_fetched: u32,
+  max_pages: u32
+}
+
+@consistency(authoritative)
+component SignalClaim {
+  owner_id: string,
+  is_private: bool,
+  source_count: u32,
+  confidence_bps: u32
+}
+
+@consistency(replicated_read)
+component MurmurFeedView {
+  published_rev: u64,
+  summary_headline: string
+}
+
+entity Mission { required: [ScoutMission], optional: [] }
+entity Claim   { required: [SignalClaim, MurmurFeedView], optional: [] }
+
+@zone(operator_ui) @rate_limit(10, 3600)
+command StartMission(mission_id: Id<Mission>, target_url: string) -> Result<bool, RsErr>
+
+@zone(scout_worker)
+command RecordCrawlCost(mission_id: Id<Mission>, cost_cents: i64, pages: u32) -> Result<bool, RsErr>
+
+@zone(operator_ui)
+command VerifyClaim(claim_id: Id<Claim>) -> Result<bool, RsErr>
+
+@zone(operator_ui)
+command RejectClaim(claim_id: Id<Claim>) -> Result<bool, RsErr>
+
+policy command StartMission    { authority: server, allow(actor, cmd) => get(Mission, cmd.mission_id) != null && (actor.role == Role.Admin || actor.id == get(Mission, cmd.mission_id).ScoutMission.owner_id) }
+policy command RecordCrawlCost { authority: server, allow(actor, cmd) => actor.role == Role.Admin || actor.role == Role.ScoutWorker }
+policy command VerifyClaim     { authority: server, allow(actor, cmd) => get(Claim, cmd.claim_id) != null && (actor.role == Role.Admin || actor.id == get(Claim, cmd.claim_id).SignalClaim.owner_id) }
+policy command RejectClaim     { authority: server, allow(actor, cmd) => get(Claim, cmd.claim_id) != null && (actor.role == Role.Admin || actor.id == get(Claim, cmd.claim_id).SignalClaim.owner_id) }
+
+event CrawlOk(mission_id: Id<Mission>, pages: u32)
+event CrawlErr(mission_id: Id<Mission>)
+event ExtractOk(mission_id: Id<Mission>, cost_cents: i64)
+event ExtractErr(mission_id: Id<Mission>)
+event FeedSynced(claim_id: Id<Claim>, rev: u64, headline: string)
+
+@zone(web_crawler) @rate_limit(60, 60) @budget_cap(500, 86400)
+effect FetchPublicUrl(mission_id: Id<Mission>, url: string) -> event CrawlOk | CrawlErr
+
+@zone(llm_api) @rate_limit(30, 60) @budget_cap(2000, 86400)
+effect ExtractClaimsLlm(mission_id: Id<Mission>, pages: u32) -> event ExtractOk | ExtractErr
+
+client_visible effect BroadcastMurmur(claim_id: Id<Claim>, rev: u64, headline: string) -> fire_and_forget
+
+machine MissionLifecycle on Mission {
+  initial: Queued
+  state Queued {
+    on command StartMission -> Crawling emits [FetchPublicUrl]
+  }
+  state Crawling {
+    on command RecordCrawlCost -> same | BudgetHalted
+    on event CrawlOk -> Extracting emits [ExtractClaimsLlm]
+    on event CrawlErr -> Failed
+  }
+  state Extracting {
+    on event ExtractOk -> Completed | BudgetHalted
+    on event ExtractErr -> Failed
+  }
+  terminal state Completed {}
+  terminal state BudgetHalted {}
+  terminal state Failed {}
+}
+
+machine ClaimReview on Claim {
+  initial: PendingReview
+  state PendingReview {
+    on command VerifyClaim -> Verified
+    on command RejectClaim -> Rejected
+  }
+  state Verified {
+    on event FeedSynced -> same emits [BroadcastMurmur]
+  }
+  terminal state Rejected {}
+}
+
+invariant MissionBudgetSafe { forall m in Mission { m.ScoutMission.spent_cents >= 0 && m.ScoutMission.max_budget_cents >= 0 && m.ScoutMission.spent_cents <= m.ScoutMission.max_budget_cents } }
+invariant MissionPagesBounded { forall m in Mission { m.ScoutMission.pages_fetched <= m.ScoutMission.max_pages } }
+invariant VerifiedClaimHasEvidence { forall c in Claim { !in_state(c, ClaimReview.Verified) || (c.SignalClaim.source_count > 0 && c.SignalClaim.confidence_bps <= 10000) } }

@@ -1,0 +1,76 @@
+{
+  "world": "airlock:omono/omono-sandbox@1.0.0",
+  "fuel_per_command": 500000,
+  "max_linear_memory_bytes": 16777216,
+  "max_effects_per_transaction": 8,
+  "denied_wasi_interfaces": [
+    "wasi:sockets/*",
+    "wasi:filesystem/*",
+    "wasi:cli/environment",
+    "wasi:http/outgoing-handler"
+  ],
+  "network_zones": [
+    {
+      "name": "browser",
+      "trust": "untrusted",
+      "auth": "session",
+      "egress": null,
+      "replay_window_s": 300
+    },
+    {
+      "name": "rhizome",
+      "trust": "internal_peer",
+      "auth": "mtls",
+      "egress": null,
+      "replay_window_s": 60
+    },
+    {
+      "name": "twilio",
+      "trust": "external",
+      "auth": "none",
+      "egress": "https://api.twilio.com",
+      "replay_window_s": 60
+    }
+  ],
+  "allowed_host_effects": [
+    {
+      "name": "SendTwilioOtp",
+      "zone": "twilio",
+      "rate_limit": [
+        3,
+        600
+      ],
+      "budget_cap": [
+        5000,
+        86400
+      ],
+      "client_visible": false,
+      "callback_events": [
+        "OtpSent",
+        "OtpSendErr"
+      ]
+    },
+    {
+      "name": "FetchRhizomeRollup",
+      "zone": "rhizome",
+      "rate_limit": [
+        10,
+        60
+      ],
+      "budget_cap": null,
+      "client_visible": false,
+      "callback_events": [
+        "RhizomeOk",
+        "RhizomeErr"
+      ]
+    },
+    {
+      "name": "PushLiveFrame",
+      "zone": null,
+      "rate_limit": null,
+      "budget_cap": null,
+      "client_visible": true,
+      "callback_events": []
+    }
+  ]
+}
