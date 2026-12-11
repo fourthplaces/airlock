@@ -21,6 +21,7 @@ fn do_build(dir: &Path) -> Result<(String, usize), String> {
     fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir.join("frontend")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir.join("infra/pulumi")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir.join("targets")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir.join("airtight")).map_err(|e| e.to_string())?;
 
     fs::write(dir.join("src/generated.rs"), &art.generated_rs).map_err(|e| e.to_string())?;
@@ -31,6 +32,14 @@ fn do_build(dir: &Path) -> Result<(String, usize), String> {
     fs::write(dir.join("frontend/client_sdk.ts"), &art.client_sdk_ts).map_err(|e| e.to_string())?;
     fs::write(dir.join("infra/docker-compose.yml"), &art.docker_compose_yml).map_err(|e| e.to_string())?;
     fs::write(dir.join("infra/pulumi/index.ts"), &art.pulumi_index_ts).map_err(|e| e.to_string())?;
+    fs::write(dir.join("targets/wrangler.toml"), &art.targets.wrangler_toml).map_err(|e| e.to_string())?;
+    fs::write(dir.join("targets/cloudflare_worker.ts"), &art.targets.cloudflare_worker_ts).map_err(|e| e.to_string())?;
+    fs::write(dir.join("targets/fly.toml"), &art.targets.fly_toml).map_err(|e| e.to_string())?;
+    fs::write(dir.join("targets/restate_service.ts"), &art.targets.restate_service_ts).map_err(|e| e.to_string())?;
+    fs::write(dir.join("targets/temporal_workflows.ts"), &art.targets.temporal_workflows_ts).map_err(|e| e.to_string())?;
+    fs::write(dir.join("targets/atlas.hcl"), &art.targets.atlas_hcl).map_err(|e| e.to_string())?;
+    fs::write(dir.join("targets/auth_adapter.ts"), &art.targets.auth_adapter_ts).map_err(|e| e.to_string())?;
+    fs::write(dir.join("airtight/COMPLIANCE_EVIDENCE.json"), &art.targets.compliance_evidence_json).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/schema_rls.sql"), &art.schema_rls_sql).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/policy_proofs.smt2"), &art.airtight.smt2).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/kani_proofs.rs"), &art.airtight.kani_rs).map_err(|e| e.to_string())?;

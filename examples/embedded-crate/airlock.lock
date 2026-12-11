@@ -2,8 +2,8 @@
 version = 1
 app = "embedded-crate"
 schema_hash = "0xb499f61f714ed742"
-source_sha256 = "ab2143b877aef034da28f9f6b328d249f7318a8326bb475c682e54aabea2de98"
-lock_digest = "1ac10be606dc8b820e7872ec7060bac1c1eaf129f35c95dadc546c934694426a"
+source_sha256 = "4fe375f6d40639720c544b8632b9256c5918b39715adfeac52b064f4ba134b9a"
+lock_digest = "0999b0b55cc1bbbbf4beb5640f59e6c14b2f8bde94750b841372390673f2555a"
 
 ---TOPOLOGY---
 // Airlock v1.1 Embedded Rust Crate Demo (build.rs zero-ceremony integration!)
@@ -12,6 +12,16 @@ lock_digest = "1ac10be606dc8b820e7872ec7060bac1c1eaf129f35c95dadc546c934694426a"
 //   2. Explicit `policy read Space` -> wire projection + Postgres FOR SELECT RLS
 //   3. `RejectCommit(Err::InvalidOtp)` -> atomically persists failed_attempts while returning Err
 //   4. Cross-entity read-only `reads: [Lease]` -> verified lease-holder check via WorldRead<'_>
+
+runtime {
+  auth:       clerk
+  db:         postgres
+  durability: restate
+  sync:       live_view
+  deploy:     cloudflare_do
+  telemetry:  otlp
+  sandbox:    wasmtime
+}
 
 network {
   zone browser   { trust: untrusted,     auth: session, replay_window_s: 300 }

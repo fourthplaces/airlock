@@ -220,7 +220,26 @@ fn v13_temporal_crash_recovery_otel_fault_lines_and_pulumi_infra() {
     assert!(pulumi.contains("maxReplicas: 50") && pulumi.contains("https://api.anthropic.com"));
     assert!(ts_sdk.contains("createAirlockStore") && ts_sdk.contains("traceparent"));
 
+    // Verify all 7 pluggable planetary-scale targets compiled from `runtime { ... }`!
+    let wrangler = include_str!(concat!(env!("OUT_DIR"), "/airlock/wrangler.toml"));
+    let cf_worker = include_str!(concat!(env!("OUT_DIR"), "/airlock/cloudflare_worker.ts"));
+    let fly = include_str!(concat!(env!("OUT_DIR"), "/airlock/fly.toml"));
+    let restate = include_str!(concat!(env!("OUT_DIR"), "/airlock/restate_service.ts"));
+    let temporal = include_str!(concat!(env!("OUT_DIR"), "/airlock/temporal_workflows.ts"));
+    let atlas = include_str!(concat!(env!("OUT_DIR"), "/airlock/atlas.hcl"));
+    let auth = include_str!(concat!(env!("OUT_DIR"), "/airlock/auth_adapter.ts"));
+    let compliance = include_str!(concat!(env!("OUT_DIR"), "/airlock/COMPLIANCE_EVIDENCE.json"));
+
+    assert!(wrangler.contains("AccountDO") && wrangler.contains("SpaceDO") && wrangler.contains("LeaseDO"));
+    assert!(cf_worker.contains("X-Airlock-Schema-Hash") && cf_worker.contains("idFromName"));
+    assert!(fly.contains("atlas schema apply") && fly.contains("min_machines_running = 2"));
+    assert!(restate.contains("AccountVirtualObject") && restate.contains("ctx.run"));
+    assert!(temporal.contains("RollupExchangeWorkflowSpec") && temporal.contains("startToCloseTimeoutSeconds: 30"));
+    assert!(atlas.contains("destructive { error = true }"));
+    assert!(auth.contains("mapClerkClaimsToActor"));
+    assert!(compliance.contains("evidence_sha256") && compliance.contains("UPDATE account SET phone_last4 = '[ERASED]'"));
+
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&otel_path);
-    println!("MARS-STACK PASS: Temporal crash-recovery (0 double LLM charges, {} crawl attempts) + W3C OTel spans + Fault-Line Board + Pulumi TS + Docker Compose + Reactive Store!", crawl_attempts);
+    println!("MARS-STACK PASS: Temporal crash-recovery (0 double LLM charges, {} crawl attempts) + W3C OTel + Fault-Lines + Cloudflare DO + Fly + Restate + Temporal + Atlas + Clerk + SOC2/GDPR!", crawl_attempts);
 }

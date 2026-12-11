@@ -10,6 +10,7 @@ pub mod emit_rust;
 pub mod emit_wire;
 pub mod emit_protocol;
 pub mod emit_infra;
+pub mod emit_targets;
 pub mod emit_durable_otel;
 pub mod emit_sql;
 pub mod emit_frontend;
@@ -17,6 +18,7 @@ pub mod emit_airtight;
 
 use ast::TopologyAst;
 use emit_airtight::AirtightBundle;
+use emit_targets::TargetOutputs;
 
 #[derive(Debug, Clone)]
 pub struct CompiledArtifacts {
@@ -30,6 +32,7 @@ pub struct CompiledArtifacts {
     pub schema_rls_sql: String,
     pub docker_compose_yml: String,
     pub pulumi_index_ts: String,
+    pub targets: TargetOutputs,
     pub airtight: AirtightBundle,
 }
 
@@ -44,6 +47,7 @@ pub fn compile_all(ast: &TopologyAst, app_name: &str) -> Result<CompiledArtifact
     let schema_rls_sql = emit_sql::compile_postgres_sql(ast, app_name);
     let docker_compose_yml = emit_infra::compile_docker_compose(ast, app_name);
     let pulumi_index_ts = emit_infra::compile_pulumi_ts(ast, app_name);
+    let targets = emit_targets::compile_targets(ast, app_name);
     let airtight = emit_airtight::compile_airtight(ast, app_name);
     Ok(CompiledArtifacts {
         schema_hash,
@@ -56,6 +60,7 @@ pub fn compile_all(ast: &TopologyAst, app_name: &str) -> Result<CompiledArtifact
         schema_rls_sql,
         docker_compose_yml,
         pulumi_index_ts,
+        targets,
         airtight,
     })
 }

@@ -72,6 +72,33 @@ pub struct InfraTopology {
     pub otel_enabled: bool,
 }
 
+/// Pluggable Target Runtime Bindings (Paperclip's `target` pattern applied to the entire cloud!)
+/// Lets one `.airlock` topology lean on best-in-class engines with zero handler rewrites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeTargets {
+    pub auth: String,       // custom_hmac | clerk | supabase | mtls
+    pub db: String,         // postgres | sqlite
+    pub durability: String, // postgres_journal | restate | temporal
+    pub sync: String,       // live_view | sse | electric_sql
+    pub deploy: String,     // docker_compose | cloudflare_do | fly | pulumi_aws
+    pub telemetry: String,  // otlp | none
+    pub sandbox: String,    // wasmtime | none
+}
+
+impl Default for RuntimeTargets {
+    fn default() -> Self {
+        Self {
+            auth: "custom_hmac".into(),
+            db: "postgres".into(),
+            durability: "postgres_journal".into(),
+            sync: "live_view".into(),
+            deploy: "docker_compose".into(),
+            telemetry: "otlp".into(),
+            sandbox: "wasmtime".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeDecl {
     Enum { name: String, variants: Vec<String> },
@@ -232,6 +259,7 @@ pub enum Expr {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TopologyAst {
     pub file: String,
+    pub runtime: RuntimeTargets,
     pub zones: Vec<ZoneDecl>,
     pub infra: InfraTopology,
     pub boundaries: Vec<BoundaryWall>,

@@ -159,7 +159,8 @@ impl Parser {
                 self.next();
                 anns.push(Annotation { name: "client_visible".into(), args: vec![] });
             }
-            if self.at_kw("network") { ast.zones.extend(self.parse_network()?); }
+            if self.at_kw("runtime") { self.parse_runtime(&mut ast.runtime)?; }
+            else if self.at_kw("network") { ast.zones.extend(self.parse_network()?); }
             else if self.at_kw("infra") { self.parse_infra(&mut ast.infra)?; }
             else if self.at_kw("boundary") { ast.boundaries.push(self.parse_boundary()?); }
             else if self.at_kw("type") { ast.types.push(self.parse_type()?); }
@@ -180,6 +181,29 @@ impl Parser {
             }
         }
         Ok(ast)
+    }
+
+    fn parse_runtime(&mut self, rt: &mut RuntimeTargets) -> Result<(), String> {
+        self.expect(TokKind::Ident, "runtime")?;
+        self.expect(TokKind::Punc, "{")?;
+        while !self.at_punc("}") && self.peek().kind != TokKind::Eof {
+            let k = self.expect_ident()?;
+            self.expect(TokKind::Punc, ":")?;
+            let v = self.next().val;
+            match k.as_str() {
+                "auth" => rt.auth = v,
+                "db" => rt.db = v,
+                "durability" => rt.durability = v,
+                "sync" => rt.sync = v,
+                "deploy" => rt.deploy = v,
+                "telemetry" => rt.telemetry = v,
+                "sandbox" => rt.sandbox = v,
+                _ => {}
+            }
+            if self.at_punc(",") { self.next(); }
+        }
+        self.expect(TokKind::Punc, "}")?;
+        Ok(())
     }
 
     fn parse_network(&mut self) -> Result<Vec<ZoneDecl>, String> {

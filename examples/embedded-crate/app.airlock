@@ -5,6 +5,16 @@
 //   3. `RejectCommit(Err::InvalidOtp)` -> atomically persists failed_attempts while returning Err
 //   4. Cross-entity read-only `reads: [Lease]` -> verified lease-holder check via WorldRead<'_>
 
+runtime {
+  auth:       clerk
+  db:         postgres
+  durability: restate
+  sync:       live_view
+  deploy:     cloudflare_do
+  telemetry:  otlp
+  sandbox:    wasmtime
+}
+
 network {
   zone browser   { trust: untrusted,     auth: session, replay_window_s: 300 }
   zone peer_sync { trust: internal_peer, auth: mtls,    replay_window_s: 60 }

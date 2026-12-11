@@ -83,6 +83,14 @@ pub fn compile(spec_rel_path: impl AsRef<Path>) {
     fs::write(out_dir.join("schema_rls.sql"), &compiled.schema_rls_sql).expect("write schema_rls.sql");
     fs::write(out_dir.join("docker-compose.yml"), &compiled.docker_compose_yml).expect("write docker-compose.yml");
     fs::write(out_dir.join("pulumi_index.ts"), &compiled.pulumi_index_ts).expect("write pulumi_index.ts");
+    fs::write(out_dir.join("wrangler.toml"), &compiled.targets.wrangler_toml).expect("write wrangler.toml");
+    fs::write(out_dir.join("cloudflare_worker.ts"), &compiled.targets.cloudflare_worker_ts).expect("write cloudflare_worker.ts");
+    fs::write(out_dir.join("fly.toml"), &compiled.targets.fly_toml).expect("write fly.toml");
+    fs::write(out_dir.join("restate_service.ts"), &compiled.targets.restate_service_ts).expect("write restate_service.ts");
+    fs::write(out_dir.join("temporal_workflows.ts"), &compiled.targets.temporal_workflows_ts).expect("write temporal_workflows.ts");
+    fs::write(out_dir.join("atlas.hcl"), &compiled.targets.atlas_hcl).expect("write atlas.hcl");
+    fs::write(out_dir.join("auth_adapter.ts"), &compiled.targets.auth_adapter_ts).expect("write auth_adapter.ts");
+    fs::write(out_dir.join("COMPLIANCE_EVIDENCE.json"), &compiled.targets.compliance_evidence_json).expect("write COMPLIANCE_EVIDENCE.json");
     fs::write(out_dir.join("policy_proofs.smt2"), &compiled.airtight.smt2).expect("write policy_proofs.smt2");
     fs::write(out_dir.join("SAFETY_CERTIFICATE.txt"), &compiled.airtight.certificate).expect("write SAFETY_CERTIFICATE.txt");
 }
