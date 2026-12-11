@@ -1,4 +1,17 @@
-# Airlock — Pure-Rust Verifiable Security Compiler for AI-Built Software
+# ⚠️ EXPERIMENT — PARKED / ARCHIVED RESEARCH PROTOTYPE ⚠️
+
+> **STATUS: EXPERIMENT (PARKED)**
+>
+> This repository is a completed research experiment exploring whether a small security-first DSL (`.airlock`) earns its weight for AI-generated Rust/Postgres/TypeScript backends.
+>
+> **Honest Verdict (after 4 rounds of adversarial security auditing):**
+> - **What worked:** Encoding secrets, default-deny read/write policies, Postgres `FORCE RLS` + `SECURITY DEFINER` guards, SSRF allowlists, and a semantic PR diff ratchet (`airlock diff --git-base`) in one small spec.
+> - **Why it's parked:** For a real `axum` / `sqlx` / Postgres stack, maintaining a custom DSL + in-memory `World` runtime does **not** clear a 9/10 bar over native Rust + Postgres primitives. ~85% of the security value can be extracted directly as tiny, zero-DSL Rust libraries (`Secret<T>`, DNS-pinning SSRF guard, `AuthedPgTx` forcing `SET LOCAL app.actor_id`, workspace crate isolation, and route-level auth/IDOR CI tests).
+> - **Revisit only if:** Building a standalone guardrail product for non-engineers vibe-coding multi-tenant SaaS backends who cannot read Rust or SQL.
+
+---
+
+# Airlock — Pure-Rust Verifiable Security Compiler (Experiment)
 
 **Single Responsibility: Verifiable Security Boundaries.**
 
