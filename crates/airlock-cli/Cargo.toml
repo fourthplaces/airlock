@@ -1,0 +1,12 @@
+[package]
+name = "airlock-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Native pure-Rust Airlock CLI & zero-dependency MCP server."
+
+[[bin]]
+name = "airlock"
+path = "src/main.rs"
+
+[dependencies]
+airlock-core = { path = "../airlock-core" }

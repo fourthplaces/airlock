@@ -1,0 +1,78 @@
+// Airlock v1.1 Embedded Rust Crate Demo (build.rs zero-ceremony integration!)
+// Showcases all 11/10 primitives together:
+//   1. Unified crate boundary wall (`boundary handlers`)
+//   2. Explicit `policy read Space` -> wire projection + Postgres FOR SELECT RLS
+//   3. `RejectCommit(Err::InvalidOtp)` -> atomically persists failed_attempts while returning Err
+//   4. Cross-entity read-only `reads: [Lease]` -> verified lease-holder check via WorldRead<'_>
+
+network {
+  zone browser   { trust: untrusted,     auth: session, replay_window_s: 300 }
+  zone peer_sync { trust: internal_peer, auth: mtls,    replay_window_s: 60 }
+}
+
+boundary handlers {
+  path: "src/handlers.rs",
+  reaches: ["generated"],
+  forbids: ["std::net", "std::fs", "unsafe"]
+}
+
+type Role = enum { Admin, Member }
+type DemoErr = enum { InvalidOtp, NotLeaseHolder, AccountLocked }
+
+actor { id: string, role: Role }
+
+@consistency(authoritative)
+component AccountAuth {
+  owner_id: string,
+  @visibility(owner) phone_last4: string,
+  @visibility(secret) otp_hash: string,
+  failed_attempts: u8
+}
+
+@consistency(authoritative)
+component SpaceMeta {
+  owner_id: string,
+  is_private: bool,
+  rev: u64
+}
+
+@consistency(authoritative)
+component LeaseMeta {
+  holder_id: string,
+  active: bool
+}
+
+entity Account { required: [AccountAuth], optional: [] }
+entity Space   { required: [SpaceMeta], optional: [] }
+entity Lease   { required: [LeaseMeta], optional: [] }
+
+@zone(browser)
+command VerifyOtp(account_id: Id<Account>, code: string) -> Result<bool, DemoErr>
+
+@zone(browser)
+command CommitWithLease(space_id: Id<Space>, lease_id: Id<Lease>) -> Result<bool, DemoErr>
+
+policy command VerifyOtp       { authority: server, allow(actor, cmd) => get(Account, cmd.account_id) != null && (actor.role == Role.Admin || actor.id == get(Account, cmd.account_id).AccountAuth.owner_id) }
+policy command CommitWithLease { authority: server, allow(actor, cmd) => get(Space, cmd.space_id) != null && (actor.role == Role.Admin || actor.id == get(Space, cmd.space_id).SpaceMeta.owner_id) }
+
+// Explicit Read Policy -> compiles to BOTH `project_space_for_actor` AND Postgres `FOR SELECT` RLS!
+policy read Space   { allow(actor, s) => actor.role == Role.Admin || !s.SpaceMeta.is_private || actor.id == s.SpaceMeta.owner_id }
+policy read Account { allow(actor, a) => actor.role == Role.Admin || actor.id == a.AccountAuth.owner_id }
+
+machine AccountAuthFlow on Account {
+  initial: ChallengeSent
+  state ChallengeSent {
+    on command VerifyOtp -> Verified | Locked | same
+  }
+  terminal state Verified {}
+  terminal state Locked {}
+}
+
+machine SpaceFlow on Space {
+  initial: Open
+  state Open {
+    on command CommitWithLease -> same reads [Lease]
+  }
+}
+
+invariant BoundedOtpAttempts { forall a in Account { a.AccountAuth.failed_attempts <= 5 } }

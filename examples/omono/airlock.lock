@@ -3,7 +3,7 @@
   "app": "omono",
   "schema_hash": "0xf9178bb4a0dac3c7",
   "source_sha256": "b66881100c588e092fe64617cac4793f6404391b2a1af1097b62ee9b1d9cf3f4",
-  "approved_at": "2026-12-11T02:57:35.271Z",
+  "approved_at": "2026-12-11T03:11:20.643Z",
   "red_team_findings": 0,
   "policy_proofs": [
     {

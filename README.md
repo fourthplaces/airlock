@@ -1,6 +1,55 @@
-# Airlock — Security-First Topology Compiler for AI-Built Software
+# Airlock — `cargo`-Native Security, State & Boundary Compiler for AI-Built Software
 
-**Airlock** turns a tiny (~90–130 line) pure-topology `.airlock` security & protocol contract into uncheatable walls across **backend, frontend, database, WASM sandbox, and cross-network boundaries** — so AI agents can write normal application logic freely while being mathematically unable to compile a secret leak, broken access control, SSRF bypass, illegal state jump, or silent security regression.
+**Airlock** turns a tiny (~90–130 line) pure-topology `.airlock` contract into uncheatable walls across **Rust crates, cross-network wires, frontend SDKs, Postgres RLS/`CHECK`, and ~20 KB WebAssembly** — with **zero external dependencies** and **1-line `build.rs` integration** so any Rust workspace (`omono`, `rootsignal`, `mothership`, `dotwork`) enforces security walls directly inside `cargo check`.
+
+## 1-Line `build.rs` Integration (Library Mode for Existing Rust Crates)
+
+```rust
+// build.rs
+fn main() {
+    airlock_build::compile("app.airlock");
+}
+```
+```rust
+// src/lib.rs
+#![forbid(unsafe_code)]
+#[allow(dead_code, unused_variables, unused_parens, unused_comparisons, non_camel_case_types)]
+pub mod generated { include!(concat!(env!("OUT_DIR"), "/airlock/generated.rs")); }
+#[allow(dead_code, unused_variables, non_camel_case_types)]
+pub mod wire { include!(concat!(env!("OUT_DIR"), "/airlock/wire.rs")); }
+```
+
+Running normal `cargo check` / `cargo test` automatically enforces:
+- **`Secret<T>` IFC & `ReadOnly<T>` replica walls**
+- **Explicit `policy read <Entity>`** (compiled into both `project_*_for_actor` and Postgres `FOR SELECT` RLS)
+- **Cross-entity `reads: [...]` (`WorldRead<'_>`)** & **`RejectCommit(Err)` / `Reject(Err)`**
+- **Unified Crate Boundary Walls (`boundary <name> { path, reaches, forbids }`)** — replaces separate `check-walls.mjs`, `blocks.toml`, and `misuse.md` scripts
+- **Signed `airlock.lock` Anti-Cheat Ratchet** (blocks Prompt #14 security regressions) + **Red-Team Gate** + **Purity Gate**
+- **Thin `AirlockLiveViewAdapter` trait** for zero-rewrite embedding into `axum` / `live-view`
+
+## Pure-Rust Workspace (`crates/`)
+
+- `crates/airlock-core` — Zero-dependency pure-Rust parser, boundary wall checker, SHA-256 lockfile, anti-cheat ratchet, and Rust/Wire/SQL/TS/WASM/Z3/Kani/WIT/Safety-Certificate emitters (`#![forbid(unsafe_code)]`).
+- `crates/airlock-build` — 1-line `build.rs` compiler crate.
+- `crates/airlock-cli` — Native `airlock` binary (`build`, `approve`, `check` with automatic `z3` & SQLite DDL checks, and native `airlock mcp`).
+
+## Quickstart
+
+```bash
+# 1. Run pure-Rust compiler workspace + embedded build.rs v1.1 + diff-oracle proofs
+RUSTC_WRAPPER='' cargo test --workspace
+(cd examples/embedded-crate && RUSTC_WRAPPER='' cargo test -- --nocapture)
+
+# 2. Run native Rust `airlock` CLI check on any example
+RUSTC_WRAPPER='' cargo run -p airlock-cli -- check examples/embedded-crate
+RUSTC_WRAPPER='' cargo run -p airlock-cli -- check examples/omono --no-lock
+
+# 3. Run full Node + Rust + Live HTTP/HMAC/SQLite + ~20KB WebAssembly suite across Omono, Dotwork, RootSignal
+npm test
+
+# 4. Boot interactive "Try to Hack It" Console
+npm run dev:omono
+```
 
 ## What One `.airlock` File Compiles Into
 

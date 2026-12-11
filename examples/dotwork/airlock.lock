@@ -3,7 +3,7 @@
   "app": "dotwork",
   "schema_hash": "0x6a82d71845e6b421",
   "source_sha256": "5ee522b79a0efd17b3f94e557ffba8879e73d1b9bcf4f8618c75135defd40634",
-  "approved_at": "2026-12-11T02:57:36.699Z",
+  "approved_at": "2026-12-11T03:11:22.230Z",
   "red_team_findings": 0,
   "policy_proofs": [
     {

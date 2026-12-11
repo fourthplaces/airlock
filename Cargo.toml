@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/airlock-core",
+    "crates/airlock-build",
+    "crates/airlock-cli",
+]
+exclude = [
+    "examples/omono",
+    "examples/dotwork",
+    "examples/rootsignal",
+    "examples/embedded-crate",
+]

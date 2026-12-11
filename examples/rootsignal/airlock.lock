@@ -3,7 +3,7 @@
   "app": "rootsignal",
   "schema_hash": "0x4e77a96bbf5beb53",
   "source_sha256": "436bbe9b10124d9a0ad31273dd2f27221c7fddd42b52a10e4c1c4ae7b0aec0ba",
-  "approved_at": "2026-12-11T02:57:37.864Z",
+  "approved_at": "2026-12-11T03:11:23.518Z",
   "red_team_findings": 0,
   "policy_proofs": [
     {
