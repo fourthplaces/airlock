@@ -90,6 +90,68 @@ pub fn compile_frontend_ts(ast: &TopologyAst, app_name: &str) -> String {
         out.push(";\n".into());
     }
 
+    // Reactive zero-glue Frontend Store with W3C OpenTelemetry traceparent + live SSE sync!
+    out.push(r#"export interface FaultLineView {
+  readonly boundary: string;
+  readonly status: "Healthy" | "Degraded" | "Tripped";
+  readonly ok: number;
+  readonly retries: number;
+  readonly crashes_recovered: number;
+  readonly security_blocked: number;
+  readonly errors: number;
+  readonly last_event: string;
+}
+
+export function createAirlockStore(baseUrl: string) {
+  const listeners = new Set<() => void>();
+  let pushEvents: readonly ClientPushEvent[] = [];
+  let seq = 0;
+
+  const hex = (n: number) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+  const notify = () => { for (const l of listeners) l(); };
+
+  return {
+    schemaHash: AIRLOCK_SCHEMA_HASH,
+    subscribe(fn: () => void) { listeners.add(fn); return () => listeners.delete(fn); },
+    getPushEvents: () => pushEvents,
+    async dispatch<K extends keyof BrowserCommandMap>(command: K, payload: BrowserCommandMap[K]) {
+      if ("actor" in (payload as object) || "role" in (payload as object)) {
+        throw new Error("AIRLOCK_SPOOF_ERR: Client payloads may never include actor or role");
+      }
+      const traceparent = `00-${hex(32)}-${hex(16)}-01`;
+      const nonce = `${Date.now()}-${++seq}-${hex(8)}`;
+      const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/airlock/cmd/${String(command)}`, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Airlock-Schema-Hash": AIRLOCK_SCHEMA_HASH,
+          "X-Airlock-Timestamp": String(Math.floor(Date.now() / 1000)),
+          "Idempotency-Key": nonce,
+          "traceparent": traceparent
+        },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) throw new Error(`AIRLOCK_HTTP_${res.status}: ${await res.text()}`);
+      return res.json();
+    },
+    connectLiveStream(onEvent?: (ev: ClientPushEvent) => void) {
+      const es = new EventSource(`${baseUrl.replace(/\/+$/, "")}/airlock/live`, { withCredentials: true });
+      es.onmessage = msg => {
+        const ev = JSON.parse(msg.data) as ClientPushEvent;
+        pushEvents = [ev, ...pushEvents.slice(0, 99)];
+        onEvent?.(ev);
+        notify();
+      };
+      return () => es.close();
+    },
+    async getFaultLines(): Promise<{ fault_lines: readonly FaultLineView[] }> {
+      const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/airlock/telemetry`, { credentials: "include" });
+      return res.json();
+    }
+  };
+}"#.into());
+
     out.join("\n")
 }
 

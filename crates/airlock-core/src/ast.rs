@@ -46,6 +46,32 @@ pub struct BoundaryWall {
     pub forbids: Vec<String>,
 }
 
+/// Declarative Cloud & Horizontal Scaling Topology (replaces hand-written Pulumi/Terraform/Compose!)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfraService {
+    pub name: String,
+    pub min_replicas: u32,
+    pub max_replicas: u32,
+    pub db: Option<String>,     // postgres | sqlite
+    pub queue: Option<String>,  // durable | none
+    pub zone: Option<String>,
+    pub auth: String,           // mtls | session | none
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfraClient {
+    pub name: String,
+    pub targets: Vec<String>,   // ts, paperclip, swift
+    pub sync: String,           // live_sse | poll
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InfraTopology {
+    pub services: Vec<InfraService>,
+    pub clients: Vec<InfraClient>,
+    pub otel_enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeDecl {
     Enum { name: String, variants: Vec<String> },
@@ -207,6 +233,7 @@ pub enum Expr {
 pub struct TopologyAst {
     pub file: String,
     pub zones: Vec<ZoneDecl>,
+    pub infra: InfraTopology,
     pub boundaries: Vec<BoundaryWall>,
     pub types: Vec<TypeDecl>,
     pub actor_fields: Vec<Field>,

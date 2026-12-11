@@ -138,3 +138,89 @@ fn v12_explicit_wire_machine_dual_endpoints_dedup_and_timeout_chaos() {
     assert_eq!(wire2.state, RollupExchangeState::Aborted);
     println!("WIRE-CHAOS PASS: dual-endpoint Omono<->Rhizome verified (wrong-sender blocked, duplicate deduplicated, drop+timeout recovered)");
 }
+
+#[test]
+fn v13_temporal_crash_recovery_otel_fault_lines_and_pulumi_infra() {
+    use embedded_airlock_demo::durable_otel::*;
+
+    let db_path = std::env::temp_dir().join(format!("airlock_durable_proof_{}.db", std::process::id()));
+    let otel_path = std::env::temp_dir().join(format!("airlock_otel_{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&otel_path);
+
+    let mut llm_charge_count = 0u32;
+    let mut crawl_attempts = 0u32;
+
+    // === WORKER INSTANCE #1: runs Step 1 (retries once, succeeds) -> Step 2 (charges LLM ONCE) -> CRASHES BEFORE STEP 3! ===
+    let trace_id = {
+        let journal = DurableJournal::open(db_path.to_string_lossy()).unwrap();
+        let mut otel = OtelFaultBoard::new(Some(otel_path.to_string_lossy().to_string()));
+        let tid = otel.new_trace_id();
+        let root = otel.record_span(&tid, None, "StartRollup", "browser -> omono_api", "OK", 0, "accepted");
+
+        // Step 1: flaky transient failure on attempt 1, succeeds on attempt 2 (auto-retry!)
+        let s1 = journal.run_step(&mut otel, &tid, Some(&root.span_id), "run-42", "fetch_sources", "omono_api -> rhizome_worker", 3, |attempt| {
+            crawl_attempts += 1;
+            if attempt == 1 { Err("transient 503".into()) } else { Ok("sources=4".into()) }
+        }).unwrap();
+        assert_eq!(s1, "sources=4");
+
+        // Step 2: expensive paid LLM call succeeds & commits to journal
+        let s2 = journal.run_step(&mut otel, &tid, Some(&root.span_id), "run-42", "extract_llm", "omono_api -> llm_api", 2, |_| {
+            llm_charge_count += 1;
+            Ok("summary=verified".into())
+        }).unwrap();
+        assert_eq!(s2, "summary=verified");
+        assert_eq!(llm_charge_count, 1);
+        tid
+        // <--- WORKER #1 DIES / CRASHES HERE BEFORE STEP 3!
+    };
+
+    // === WORKER INSTANCE #2 (FAILOVER REPLICA): resumes same run-42 from durable SQLite journal! ===
+    {
+        let journal = DurableJournal::open(db_path.to_string_lossy()).unwrap();
+        let mut otel = OtelFaultBoard::new(Some(otel_path.to_string_lossy().to_string()));
+
+        // Replays Step 1 & Step 2 directly from durable journal -> ZERO re-execution, ZERO double LLM charge!
+        let r1 = journal.run_step(&mut otel, &trace_id, None, "run-42", "fetch_sources", "omono_api -> rhizome_worker", 3, |_| {
+            panic!("BUG: Step 1 must NEVER re-execute after crash!");
+        }).unwrap();
+        let r2 = journal.run_step(&mut otel, &trace_id, None, "run-42", "extract_llm", "omono_api -> llm_api", 2, |_| {
+            llm_charge_count += 1;
+            panic!("BUG: Paid LLM Step 2 must NEVER double-charge after crash!");
+        }).unwrap();
+        assert_eq!(r1, "sources=4");
+        assert_eq!(r2, "summary=verified");
+        assert_eq!(llm_charge_count, 1);
+
+        // Step 3 executes cleanly on Worker #2 and finishes!
+        let r3 = journal.run_step(&mut otel, &trace_id, None, "run-42", "publish_live_frame", "omono_api -> omono_web", 2, |_| {
+            Ok("pushed=rev2".into())
+        }).unwrap();
+        assert_eq!(r3, "pushed=rev2");
+
+        // Verify live Fault-Line Board & W3C OTel traceparent JSON!
+        let dash = otel.to_dashboard_json();
+        assert!(dash.contains("omono_api -> llm_api"));
+        assert!(dash.contains("\"crashes_recovered\":1"));
+        assert!(otel.spans[0].traceparent().starts_with("00-"));
+    }
+
+    // Verify OTLP JSONL spans were written across BOTH workers under the exact same trace_id!
+    let otlp_lines = std::fs::read_to_string(&otel_path).unwrap();
+    assert!(otlp_lines.contains("REPLAYED_AFTER_CRASH"));
+    assert!(otlp_lines.contains("RETRY"));
+    assert!(otlp_lines.contains(&trace_id));
+
+    // Verify auto-generated Pulumi TS & Docker Compose exist in OUT_DIR!
+    let compose = include_str!(concat!(env!("OUT_DIR"), "/airlock/docker-compose.yml"));
+    let pulumi = include_str!(concat!(env!("OUT_DIR"), "/airlock/pulumi_index.ts"));
+    let ts_sdk = include_str!(concat!(env!("OUT_DIR"), "/airlock/client_sdk.ts"));
+    assert!(compose.contains("otel_collector:") && compose.contains("rhizome_worker:"));
+    assert!(pulumi.contains("maxReplicas: 50") && pulumi.contains("https://api.anthropic.com"));
+    assert!(ts_sdk.contains("createAirlockStore") && ts_sdk.contains("traceparent"));
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&otel_path);
+    println!("MARS-STACK PASS: Temporal crash-recovery (0 double LLM charges, {} crawl attempts) + W3C OTel spans + Fault-Line Board + Pulumi TS + Docker Compose + Reactive Store!", crawl_attempts);
+}

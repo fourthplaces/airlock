@@ -9,6 +9,8 @@ pub mod lockfile;
 pub mod emit_rust;
 pub mod emit_wire;
 pub mod emit_protocol;
+pub mod emit_infra;
+pub mod emit_durable_otel;
 pub mod emit_sql;
 pub mod emit_frontend;
 pub mod emit_airtight;
@@ -22,9 +24,12 @@ pub struct CompiledArtifacts {
     pub generated_rs: String,
     pub wire_rs: String,
     pub protocols_rs: String,
+    pub durable_otel_rs: String,
     pub wasm_abi_rs: String,
     pub client_sdk_ts: String,
     pub schema_rls_sql: String,
+    pub docker_compose_yml: String,
+    pub pulumi_index_ts: String,
     pub airtight: AirtightBundle,
 }
 
@@ -33,18 +38,24 @@ pub fn compile_all(ast: &TopologyAst, app_name: &str) -> Result<CompiledArtifact
     let generated_rs = emit_rust::compile_airlock_to_rust(ast)?;
     let wire_rs = emit_wire::compile_wire_rust(ast);
     let protocols_rs = emit_protocol::compile_protocols_rust(ast)?;
+    let durable_otel_rs = emit_durable_otel::compile_durable_otel_rust(ast, app_name);
     let wasm_abi_rs = emit_frontend::compile_wasm_abi_rs(ast);
     let client_sdk_ts = emit_frontend::compile_frontend_ts(ast, app_name);
     let schema_rls_sql = emit_sql::compile_postgres_sql(ast, app_name);
+    let docker_compose_yml = emit_infra::compile_docker_compose(ast, app_name);
+    let pulumi_index_ts = emit_infra::compile_pulumi_ts(ast, app_name);
     let airtight = emit_airtight::compile_airtight(ast, app_name);
     Ok(CompiledArtifacts {
         schema_hash,
         generated_rs,
         wire_rs,
         protocols_rs,
+        durable_otel_rs,
         wasm_abi_rs,
         client_sdk_ts,
         schema_rls_sql,
+        docker_compose_yml,
+        pulumi_index_ts,
         airtight,
     })
 }

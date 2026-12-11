@@ -1,9 +1,9 @@
 # AIRLOCK v1.1 SIGNED SECURITY LOCKFILE — DO NOT EDIT MANUALLY!
 version = 1
 app = "embedded-crate"
-schema_hash = "0x1496e1ef01b2e919"
-source_sha256 = "d84d6b2830c1f6efb07995bb636943b85fd4f25a0c1571c8cce48324545e51ab"
-lock_digest = "1bd950bc47590c7b9b55803bacb5a60bbc85fa1f17e4a0dd812a03a936b19ad4"
+schema_hash = "0xb499f61f714ed742"
+source_sha256 = "ab2143b877aef034da28f9f6b328d249f7318a8326bb475c682e54aabea2de98"
+lock_digest = "1ac10be606dc8b820e7872ec7060bac1c1eaf129f35c95dadc546c934694426a"
 
 ---TOPOLOGY---
 // Airlock v1.1 Embedded Rust Crate Demo (build.rs zero-ceremony integration!)
@@ -16,6 +16,14 @@ lock_digest = "1bd950bc47590c7b9b55803bacb5a60bbc85fa1f17e4a0dd812a03a936b19ad4"
 network {
   zone browser   { trust: untrusted,     auth: session, replay_window_s: 300 }
   zone peer_sync { trust: internal_peer, auth: mtls,    replay_window_s: 60 }
+  zone llm_api   { trust: external,      auth: none,    egress: "https://api.anthropic.com", replay_window_s: 60 }
+}
+
+infra {
+  service omono_api      { min_replicas: 2, max_replicas: 20, db: postgres, queue: durable, auth: session }
+  service rhizome_worker { min_replicas: 1, max_replicas: 50, queue: durable, auth: mtls }
+  client  omono_web      { targets: [ts, paperclip], sync: live_sse }
+  telemetry: opentelemetry
 }
 
 boundary handlers {

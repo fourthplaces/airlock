@@ -152,6 +152,19 @@ pub fn compile_postgres_sql(ast: &TopologyAst, app_name: &str) -> String {
         lines.push(String::new());
     }
 
+    // Built-in Temporal/DBOS-grade Durable Step Journal table (zero external Temporal cluster!)
+    lines.push("-- Built-in Durable Workflow Step Journal (survives crashes & horizontal failover)".into());
+    lines.push("CREATE TABLE IF NOT EXISTS airlock_journal (".into());
+    lines.push("  run_id TEXT NOT NULL,".into());
+    lines.push("  step_name TEXT NOT NULL,".into());
+    lines.push("  status TEXT NOT NULL CHECK (status IN ('COMPLETED', 'DEAD_LETTER')),".into());
+    lines.push("  attempt INTEGER NOT NULL,".into());
+    lines.push("  output TEXT NOT NULL,".into());
+    lines.push("  trace_id TEXT NOT NULL,".into());
+    lines.push("  updated_at_ms BIGINT NOT NULL,".into());
+    lines.push("  PRIMARY KEY (run_id, step_name)".into());
+    lines.push(");".into());
+    lines.push(String::new());
     lines.push("COMMIT;".into());
     lines.join("\n")
 }

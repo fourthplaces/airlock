@@ -77,9 +77,12 @@ pub fn compile(spec_rel_path: impl AsRef<Path>) {
     fs::write(out_dir.join("generated.rs"), &compiled.generated_rs).expect("write generated.rs");
     fs::write(out_dir.join("wire.rs"), &compiled.wire_rs).expect("write wire.rs");
     fs::write(out_dir.join("protocols.rs"), &compiled.protocols_rs).expect("write protocols.rs");
+    fs::write(out_dir.join("durable_otel.rs"), &compiled.durable_otel_rs).expect("write durable_otel.rs");
     fs::write(out_dir.join("wasm_abi.rs"), &compiled.wasm_abi_rs).expect("write wasm_abi.rs");
     fs::write(out_dir.join("client_sdk.ts"), &compiled.client_sdk_ts).expect("write client_sdk.ts");
     fs::write(out_dir.join("schema_rls.sql"), &compiled.schema_rls_sql).expect("write schema_rls.sql");
+    fs::write(out_dir.join("docker-compose.yml"), &compiled.docker_compose_yml).expect("write docker-compose.yml");
+    fs::write(out_dir.join("pulumi_index.ts"), &compiled.pulumi_index_ts).expect("write pulumi_index.ts");
     fs::write(out_dir.join("policy_proofs.smt2"), &compiled.airtight.smt2).expect("write policy_proofs.smt2");
     fs::write(out_dir.join("SAFETY_CERTIFICATE.txt"), &compiled.airtight.certificate).expect("write SAFETY_CERTIFICATE.txt");
 }

@@ -20,13 +20,17 @@ fn do_build(dir: &Path) -> Result<(String, usize), String> {
 
     fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir.join("frontend")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir.join("infra/pulumi")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir.join("airtight")).map_err(|e| e.to_string())?;
 
     fs::write(dir.join("src/generated.rs"), &art.generated_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("src/wire.rs"), &art.wire_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("src/protocols.rs"), &art.protocols_rs).map_err(|e| e.to_string())?;
+    fs::write(dir.join("src/durable_otel.rs"), &art.durable_otel_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("src/wasm_abi.rs"), &art.wasm_abi_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("frontend/client_sdk.ts"), &art.client_sdk_ts).map_err(|e| e.to_string())?;
+    fs::write(dir.join("infra/docker-compose.yml"), &art.docker_compose_yml).map_err(|e| e.to_string())?;
+    fs::write(dir.join("infra/pulumi/index.ts"), &art.pulumi_index_ts).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/schema_rls.sql"), &art.schema_rls_sql).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/policy_proofs.smt2"), &art.airtight.smt2).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/kani_proofs.rs"), &art.airtight.kani_rs).map_err(|e| e.to_string())?;

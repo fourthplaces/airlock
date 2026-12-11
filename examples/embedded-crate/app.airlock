@@ -8,6 +8,14 @@
 network {
   zone browser   { trust: untrusted,     auth: session, replay_window_s: 300 }
   zone peer_sync { trust: internal_peer, auth: mtls,    replay_window_s: 60 }
+  zone llm_api   { trust: external,      auth: none,    egress: "https://api.anthropic.com", replay_window_s: 60 }
+}
+
+infra {
+  service omono_api      { min_replicas: 2, max_replicas: 20, db: postgres, queue: durable, auth: session }
+  service rhizome_worker { min_replicas: 1, max_replicas: 50, queue: durable, auth: mtls }
+  client  omono_web      { targets: [ts, paperclip], sync: live_sse }
+  telemetry: opentelemetry
 }
 
 boundary handlers {
