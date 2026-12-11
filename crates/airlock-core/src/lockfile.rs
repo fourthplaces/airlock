@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
-//! Pure-Rust FIPS-180-4 SHA-256, canonical schema_hash, and signed `airlock.lock` verification.
+//! Pure-Rust FIPS-180-4 SHA-256, canonical schema_hash, and integrity `airlock.lock` verification.
+//! NOTE: `airlock.lock` uses an unkeyed SHA-256 integrity digest (NOT asymmetric signing).
+//! Protect `airlock.lock` via GitHub `CODEOWNERS` and run `airlock diff origin/main:app.airlock app.airlock` in CI
+//! so an AI coding agent cannot silently regenerate the baseline!
 
 use crate::ast::TopologyAst;
 
@@ -93,7 +96,7 @@ impl Lockfile {
 
     pub fn to_toml_text(&self) -> String {
         format!(
-            "# AIRLOCK v1.1 SIGNED SECURITY LOCKFILE — DO NOT EDIT MANUALLY!\nversion = 1\napp = \"{}\"\nschema_hash = \"{}\"\nsource_sha256 = \"{}\"\nlock_digest = \"{}\"\n\n---TOPOLOGY---\n{}",
+            "# AIRLOCK SECURITY INTEGRITY LOCKFILE (protect via CODEOWNERS & CI `airlock diff`)\nversion = 1\napp = \"{}\"\nschema_hash = \"{}\"\nsource_sha256 = \"{}\"\nlock_digest = \"{}\"\n\n---TOPOLOGY---\n{}",
             self.app, self.schema_hash, self.source_sha256, self.lock_digest, self.topology_source
         )
     }

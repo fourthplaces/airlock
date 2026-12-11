@@ -1,31 +1,16 @@
-// Airlock v1.1 Embedded Rust Crate Demo (build.rs zero-ceremony integration!)
-// Showcases all 11/10 primitives together:
-//   1. Unified crate boundary wall (`boundary handlers`)
-//   2. Explicit `policy read Space` -> wire projection + Postgres FOR SELECT RLS
-//   3. `RejectCommit(Err::InvalidOtp)` -> atomically persists failed_attempts while returning Err
-//   4. Cross-entity read-only `reads: [Lease]` -> verified lease-holder check via WorldRead<'_>
-
-runtime {
-  auth:       clerk
-  db:         postgres
-  durability: restate
-  sync:       live_view
-  deploy:     cloudflare_do
-  telemetry:  otlp
-  sandbox:    wasmtime
-}
+// Airlock Verifiable Security Demo (1-line build.rs integration for existing Rust crates)
+// Strictly in service of Verifiable Security (zero infra/durability/OTel theater):
+//   1. Unified crate boundary wall (`boundary handlers` — tokenizer-enforced `forbids` + `reaches`)
+//   2. Explicit `policy read` -> default-deny in BOTH Rust (`project_*_for_actor`) AND Postgres (`FORCE RLS`)
+//   3. Isolated `SECURITY DEFINER` command guards (no Postgres permissive `FOR UPDATE` OR-widening)
+//   4. Hardened `&Secret<T>` (constant-time `verify_eq_str`), newtype `Id<E>`, `<Comp>Mut<'a>` `&str` `owner_id`, private `World`
+//   5. `RejectCommit` + per-edge scoped `Read_*` + deadlock-free mTLS `protocol` wire + hardened SSRF firewall
 
 network {
   zone browser   { trust: untrusted,     auth: session, replay_window_s: 300 }
   zone peer_sync { trust: internal_peer, auth: mtls,    replay_window_s: 60 }
   zone llm_api   { trust: external,      auth: none,    egress: "https://api.anthropic.com", replay_window_s: 60 }
-}
-
-infra {
-  service omono_api      { min_replicas: 2, max_replicas: 20, db: postgres, queue: durable, auth: session }
-  service rhizome_worker { min_replicas: 1, max_replicas: 50, queue: durable, auth: mtls }
-  client  omono_web      { targets: [ts, paperclip], sync: live_sse }
-  telemetry: opentelemetry
+  zone crawler   { trust: external,      auth: none,    egress: public_internet_no_private_ips, replay_window_s: 60 }
 }
 
 boundary handlers {
@@ -73,7 +58,8 @@ command CommitWithLease(space_id: Id<Space>, lease_id: Id<Lease>) -> Result<bool
 policy command VerifyOtp       { authority: server, allow(actor, cmd) => get(Account, cmd.account_id) != null && (actor.role == Role.Admin || actor.id == get(Account, cmd.account_id).AccountAuth.owner_id) }
 policy command CommitWithLease { authority: server, allow(actor, cmd) => get(Space, cmd.space_id) != null && (actor.role == Role.Admin || actor.id == get(Space, cmd.space_id).SpaceMeta.owner_id) }
 
-// Explicit Read Policy -> compiles to BOTH `project_space_for_actor` AND Postgres `FOR SELECT` RLS!
+// Explicit Read Policies -> compiled to BOTH `project_*_for_actor` AND Postgres `FOR SELECT` RLS!
+// Notice `Lease` has NO `policy read`, so `Lease` is DEFAULT-DENY in BOTH Rust and Postgres!
 policy read Space   { allow(actor, s) => actor.role == Role.Admin || !s.SpaceMeta.is_private || actor.id == s.SpaceMeta.owner_id }
 policy read Account { allow(actor, a) => actor.role == Role.Admin || actor.id == a.AccountAuth.owner_id }
 
@@ -93,7 +79,7 @@ machine SpaceFlow on Space {
   }
 }
 
-// Explicit Middle-Island Wire Protocol ("the invisible island between Omono and Rhizome")
+// Explicit Cross-Network mTLS Wire Protocol (deadlock-free + dual-endpoint projected)
 protocol RollupExchange {
   participants: [omono, rhizome]
   delivery: at_least_once

@@ -159,9 +159,7 @@ impl Parser {
                 self.next();
                 anns.push(Annotation { name: "client_visible".into(), args: vec![] });
             }
-            if self.at_kw("runtime") { self.parse_runtime(&mut ast.runtime)?; }
-            else if self.at_kw("network") { ast.zones.extend(self.parse_network()?); }
-            else if self.at_kw("infra") { self.parse_infra(&mut ast.infra)?; }
+            if self.at_kw("network") { ast.zones.extend(self.parse_network()?); }
             else if self.at_kw("boundary") { ast.boundaries.push(self.parse_boundary()?); }
             else if self.at_kw("type") { ast.types.push(self.parse_type()?); }
             else if self.at_kw("actor") { self.next(); ast.actor_fields = self.parse_field_block()?; }
@@ -181,29 +179,6 @@ impl Parser {
             }
         }
         Ok(ast)
-    }
-
-    fn parse_runtime(&mut self, rt: &mut RuntimeTargets) -> Result<(), String> {
-        self.expect(TokKind::Ident, "runtime")?;
-        self.expect(TokKind::Punc, "{")?;
-        while !self.at_punc("}") && self.peek().kind != TokKind::Eof {
-            let k = self.expect_ident()?;
-            self.expect(TokKind::Punc, ":")?;
-            let v = self.next().val;
-            match k.as_str() {
-                "auth" => rt.auth = v,
-                "db" => rt.db = v,
-                "durability" => rt.durability = v,
-                "sync" => rt.sync = v,
-                "deploy" => rt.deploy = v,
-                "telemetry" => rt.telemetry = v,
-                "sandbox" => rt.sandbox = v,
-                _ => {}
-            }
-            if self.at_punc(",") { self.next(); }
-        }
-        self.expect(TokKind::Punc, "}")?;
-        Ok(())
     }
 
     fn parse_network(&mut self) -> Result<Vec<ZoneDecl>, String> {
@@ -233,65 +208,6 @@ impl Parser {
         }
         self.expect(TokKind::Punc, "}")?;
         Ok(zones)
-    }
-
-    fn parse_infra(&mut self, infra: &mut InfraTopology) -> Result<(), String> {
-        self.expect(TokKind::Ident, "infra")?;
-        self.expect(TokKind::Punc, "{")?;
-        while !self.at_punc("}") && self.peek().kind != TokKind::Eof {
-            if self.at_kw("service") {
-                self.next();
-                let name = self.expect_ident()?;
-                self.expect(TokKind::Punc, "{")?;
-                let mut svc = InfraService {
-                    name, min_replicas: 1, max_replicas: 1, db: None, queue: None, zone: None, auth: "mtls".into()
-                };
-                while !self.at_punc("}") && self.peek().kind != TokKind::Eof {
-                    let k = self.expect_ident()?;
-                    self.expect(TokKind::Punc, ":")?;
-                    match k.as_str() {
-                        "min_replicas" => svc.min_replicas = self.next().val.parse().unwrap_or(1),
-                        "max_replicas" => svc.max_replicas = self.next().val.parse().unwrap_or(1),
-                        "db" => svc.db = Some(self.next().val),
-                        "queue" => svc.queue = Some(self.next().val),
-                        "zone" => svc.zone = Some(self.next().val),
-                        "auth" => svc.auth = self.next().val,
-                        _ => { let _ = self.next(); }
-                    }
-                    if self.at_punc(",") { self.next(); }
-                }
-                self.expect(TokKind::Punc, "}")?;
-                infra.services.push(svc);
-            } else if self.at_kw("client") {
-                self.next();
-                let name = self.expect_ident()?;
-                self.expect(TokKind::Punc, "{")?;
-                let mut cl = InfraClient { name, targets: vec!["ts".into()], sync: "live_sse".into() };
-                while !self.at_punc("}") && self.peek().kind != TokKind::Eof {
-                    let k = self.expect_ident()?;
-                    self.expect(TokKind::Punc, ":")?;
-                    match k.as_str() {
-                        "targets" => cl.targets = self.parse_str_list()?,
-                        "sync" => cl.sync = self.next().val,
-                        _ => { let _ = self.next(); }
-                    }
-                    if self.at_punc(",") { self.next(); }
-                }
-                self.expect(TokKind::Punc, "}")?;
-                infra.clients.push(cl);
-            } else if self.at_kw("telemetry") {
-                self.next();
-                self.expect(TokKind::Punc, ":")?;
-                let v = self.next().val;
-                infra.otel_enabled = v == "opentelemetry" || v == "otel" || v == "true";
-            } else {
-                let k = self.peek();
-                return Err(format!("{}:{}:{}: Unexpected '{}' in infra", self.file, k.line, k.col, k.val));
-            }
-            if self.at_punc(",") { self.next(); }
-        }
-        self.expect(TokKind::Punc, "}")?;
-        Ok(())
     }
 
     fn parse_str_list(&mut self) -> Result<Vec<String>, String> {

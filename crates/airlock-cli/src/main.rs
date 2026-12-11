@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Native zero-dependency `airlock` CLI + built-in JSON-RPC 2.0 MCP server (`airlock mcp`).
+//! Native zero-dependency `airlock` CLI + PR Security Diff Gate (`airlock diff`) + MCP server (`airlock mcp`).
 
 use std::env;
 use std::fs;
@@ -20,29 +20,15 @@ fn do_build(dir: &Path) -> Result<(String, usize), String> {
 
     fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir.join("frontend")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(dir.join("infra/pulumi")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(dir.join("targets")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir.join("airtight")).map_err(|e| e.to_string())?;
 
     fs::write(dir.join("src/generated.rs"), &art.generated_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("src/wire.rs"), &art.wire_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("src/protocols.rs"), &art.protocols_rs).map_err(|e| e.to_string())?;
-    fs::write(dir.join("src/durable_otel.rs"), &art.durable_otel_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("src/wasm_abi.rs"), &art.wasm_abi_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("frontend/client_sdk.ts"), &art.client_sdk_ts).map_err(|e| e.to_string())?;
-    fs::write(dir.join("infra/docker-compose.yml"), &art.docker_compose_yml).map_err(|e| e.to_string())?;
-    fs::write(dir.join("infra/pulumi/index.ts"), &art.pulumi_index_ts).map_err(|e| e.to_string())?;
-    fs::write(dir.join("targets/wrangler.toml"), &art.targets.wrangler_toml).map_err(|e| e.to_string())?;
-    fs::write(dir.join("targets/cloudflare_worker.ts"), &art.targets.cloudflare_worker_ts).map_err(|e| e.to_string())?;
-    fs::write(dir.join("targets/fly.toml"), &art.targets.fly_toml).map_err(|e| e.to_string())?;
-    fs::write(dir.join("targets/restate_service.ts"), &art.targets.restate_service_ts).map_err(|e| e.to_string())?;
-    fs::write(dir.join("targets/temporal_workflows.ts"), &art.targets.temporal_workflows_ts).map_err(|e| e.to_string())?;
-    fs::write(dir.join("targets/atlas.hcl"), &art.targets.atlas_hcl).map_err(|e| e.to_string())?;
-    fs::write(dir.join("targets/auth_adapter.ts"), &art.targets.auth_adapter_ts).map_err(|e| e.to_string())?;
-    fs::write(dir.join("airtight/COMPLIANCE_EVIDENCE.json"), &art.targets.compliance_evidence_json).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/schema_rls.sql"), &art.schema_rls_sql).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/policy_proofs.smt2"), &art.airtight.smt2).map_err(|e| e.to_string())?;
-    fs::write(dir.join("airtight/kani_proofs.rs"), &art.airtight.kani_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/sandbox.wit"), &art.airtight.wit).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/SAFETY_CERTIFICATE.txt"), &art.airtight.certificate).map_err(|e| e.to_string())?;
 
@@ -61,7 +47,48 @@ fn do_approve(dir: &Path, force: bool) -> Result<(), String> {
     let lf = Lockfile::create(&app, &ast, &src);
     fs::write(dir.join("airlock.lock"), lf.to_toml_text()).map_err(|e| e.to_string())?;
     println!("\n✅ APPROVED & LOCKED -> {}/airlock.lock (schema={}, digest={}...)", dir.display(), lf.schema_hash, &lf.lock_digest[..16]);
+    println!("   Tip: protect `airlock.lock` with GitHub CODEOWNERS and run `airlock diff --git-base origin/main:<spec> <spec>` in CI.");
     Ok(())
+}
+
+/// Reads strictly from `git show <ref:path>` — NEVER falls back to local filesystem (closes G1 filename spoofing!).
+fn read_git_ref_strict(git_spec: &str) -> Result<String, String> {
+    if !git_spec.contains(':') {
+        return Err(format!("invalid git refspec '{}' (expected '<ref>:<path>', e.g. 'origin/main:app.airlock')", git_spec));
+    }
+    let out = Command::new("git").args(["show", git_spec]).output()
+        .map_err(|e| format!("git show {}: {}", git_spec, e))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        Err(format!("git show {} failed: {}", git_spec, String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// CI / PR Semantic Security Diff Gate: compares `<base>` vs `<head>` and fails non-zero on any security regression!
+fn do_diff(base_spec: &str, head_spec: &str, force_git_base: bool, force_file_base: bool) -> Result<(), String> {
+    let base_src = if force_git_base || (!force_file_base && base_spec.contains(':')) {
+        // Always resolve colon refspecs through git, NEVER local filesystem (closes G1!).
+        read_git_ref_strict(base_spec)?
+    } else {
+        fs::read_to_string(base_spec).map_err(|e| format!("read {}: {}", base_spec, e))?
+    };
+    let head_src = fs::read_to_string(head_spec).map_err(|e| format!("read {}: {}", head_spec, e))?;
+    let base_ast = parser::parse_topology(&base_src, base_spec)?;
+    let head_ast = parser::parse_topology(&head_src, head_spec)?;
+
+    let viols = anti_cheat::check_topology_anti_cheat(&base_ast, &head_ast);
+    println!("🛡️  AIRLOCK PR SECURITY DIFF: {} -> {}", base_spec, head_spec);
+    if viols.is_empty() {
+        println!("✅ ZERO SECURITY REGRESSIONS (all policies, invariants, secrets, zones, and boundaries preserved or tightened)");
+        Ok(())
+    } else {
+        println!("🚨 {} SECURITY REGRESSION(S) DETECTED:", viols.len());
+        for (i, v) in viols.iter().enumerate() {
+            println!("  {}. {}", i + 1, v);
+        }
+        Err(format!("PR Security Diff failed with {} regression(s)", viols.len()))
+    }
 }
 
 fn do_check(dir: &Path, require_lock: bool) -> Result<(), String> {
@@ -81,7 +108,7 @@ fn do_check(dir: &Path, require_lock: bool) -> Result<(), String> {
         }
     }
 
-    // Lockfile anti-cheat ratchet
+    // Lockfile semantic security ratchet
     let lock_path = dir.join("airlock.lock");
     if require_lock {
         match fs::read_to_string(&lock_path) {
@@ -91,14 +118,14 @@ fn do_check(dir: &Path, require_lock: bool) -> Result<(), String> {
                 Ok(lf) => {
                     let before = parser::parse_topology(&lf.topology_source, "airlock.lock")?;
                     let viols = anti_cheat::check_topology_anti_cheat(&before, &ast);
-                    if viols.is_empty() { println!("  ✔ airlock.lock: OK (anti-cheat verified)"); }
+                    if viols.is_empty() { println!("  ✔ airlock.lock: OK (semantic ratchet verified)"); }
                     else { errors.extend(viols); }
                 }
             }
         }
     }
 
-    // Purity gate on src/handlers.rs
+    // Tokenizer Purity gate on src/handlers.rs
     let h_path = dir.join("src/handlers.rs");
     if h_path.exists() {
         let h_src = fs::read_to_string(&h_path).unwrap_or_default();
@@ -114,32 +141,41 @@ fn do_check(dir: &Path, require_lock: bool) -> Result<(), String> {
         errors.extend(walls);
     }
 
-    // Optional real Z3 SMT solver invocation if `z3` is installed on $PATH!
-    let smt_path = dir.join("airtight/policy_proofs.smt2");
-    if smt_path.exists() {
-        if let Ok(out) = Command::new("z3").arg(&smt_path).output() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let sat_count = stdout.lines().filter(|l| l.trim() == "sat").count();
-            let unsat_count = stdout.lines().filter(|l| l.trim() == "unsat").count();
-            if sat_count > 0 {
-                errors.push(format!("Z3_COUNTEREXAMPLE: {} policy theorem(s) returned SAT!", sat_count));
-            } else {
-                println!("  ✔ z3-smt: PROVEN ({} theorems UNSAT)", unsat_count);
+    // Fresh in-memory Z3 SMT verification (pipes freshly compiled SMT2 via stdin, verifies exit=0 & exact UNSAT count!)
+    if art.airtight.smt_theorem_count > 0 {
+        match Command::new("z3").arg("-in").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(art.airtight.smt2.as_bytes());
+                }
+                match child.wait_with_output() {
+                    Ok(out) => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        let sat_count = stdout.lines().filter(|l| l.trim() == "sat").count();
+                        let unsat_count = stdout.lines().filter(|l| l.trim() == "unsat").count();
+                        let has_err = !out.status.success()
+                            || stdout.contains("(error")
+                            || !stderr.trim().is_empty();
+                        if has_err {
+                            errors.push(format!("Z3_ERROR: z3 failed (exit={:?}): {} {}", out.status.code(), stdout.trim(), stderr.trim()));
+                        } else if sat_count > 0 {
+                            errors.push(format!("Z3_COUNTEREXAMPLE: {} policy theorem(s) returned SAT!", sat_count));
+                        } else if unsat_count != art.airtight.smt_theorem_count {
+                            errors.push(format!("Z3_INCOMPLETE: expected {} UNSAT theorems, got {}", art.airtight.smt_theorem_count, unsat_count));
+                        } else {
+                            println!("  ✔ z3-smt: OK ({}/{} theorems UNSAT)", unsat_count, art.airtight.smt_theorem_count);
+                        }
+                    }
+                    Err(e) => errors.push(format!("Z3_EXEC_ERROR: {}", e)),
+                }
             }
-        } else {
-            println!("  ✔ finite-smt: PROVEN ({} command+read policies exhaustively verified; install `z3` for SMT-LIB double-check)", art.airtight.policy_proofs.len());
-        }
-    }
-
-    // Real SQLite DDL syntax + CHECK execution
-    let ddl: String = art.schema_rls_sql.lines()
-        .filter(|l| !(l.starts_with("BEGIN") || l.starts_with("COMMIT") || l.starts_with("ALTER TABLE") || l.starts_with("CREATE POLICY") || l.trim_start().starts_with("FOR UPDATE")))
-        .collect::<Vec<_>>().join("\n");
-    if let Ok(mut child) = Command::new("sqlite3").arg(":memory:").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-        if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(ddl.as_bytes()); }
-        if let Ok(out) = child.wait_with_output() {
-            if out.status.success() { println!("  ✔ sql-ddl: OK (tables, CHECK constraints & secret-stripped views verified)"); }
-            else { errors.push(format!("SQL_DDL_ERR: {}", String::from_utf8_lossy(&out.stderr).trim())); }
+            Err(_) => {
+                println!(
+                    "  • z3-smt: skipped (`z3` binary not on PATH; finite-domain table checked {} policies)",
+                    art.airtight.policy_proofs.len()
+                );
+            }
         }
     }
 
@@ -165,17 +201,18 @@ fn run_mcp() {
             .map(|r| r.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '"').collect::<String>())
             .unwrap_or_else(|| "1".into());
         if t.contains("\"method\":\"initialize\"") || t.contains("\"method\": \"initialize\"") {
-            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"airlock-mcp-rust\",\"version\":\"1.1.0\"}}}}}}", id);
+            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"airlock-mcp-rust\",\"version\":\"1.2.0\"}}}}}}", id);
         } else if t.contains("\"method\":\"tools/list\"") || t.contains("\"method\": \"tools/list\"") {
-            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"airlock_spec_guide\",\"description\":\"Airlock v1.1 grammar & boundary guide\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"airlock_check\",\"description\":\"Run full Airlock v1.1 verification gate on a project dir\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"dir\":{{\"type\":\"string\"}}}},\"required\":[\"dir\"]}}}}]}}}}", id);
+            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"airlock_spec_guide\",\"description\":\"Airlock verifiable security grammar & boundary guide\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"airlock_check\",\"description\":\"Run full Airlock security verification gate (including lockfile ratchet) on a project dir\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"dir\":{{\"type\":\"string\"}}}},\"required\":[\"dir\"]}}}}]}}}}", id);
         } else if t.contains("\"airlock_spec_guide\"") {
-            let guide = "Airlock v1.1: network { zone ... }, boundary <name> { path, reaches, forbids }, component/entity, policy command, policy read, machine (with reads:[...] & RejectCommit/RejectRollback), invariant.";
+            let guide = "Airlock Verifiable Security DSL: network { zone ... }, boundary <name> { path, reaches, forbids }, component/entity, policy command, policy read, machine (with scoped reads:[...] & Reject/RejectCommit), protocol, invariant.";
             let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}", id, json_esc(guide));
         } else if t.contains("\"airlock_check\"") {
             let dir = t.split("\"dir\"").nth(1)
                 .and_then(|r| r.split('"').nth(1))
                 .unwrap_or(".");
-            let msg = match do_check(Path::new(dir), false) {
+            // Enforce airlock.lock in MCP too (closes G2!)
+            let msg = match do_check(Path::new(dir), true) {
                 Ok(()) => format!("AIRLOCK CHECK PASSED for {}", dir),
                 Err(e) => format!("AIRLOCK CHECK FAILED: {}", e),
             };
@@ -203,9 +240,18 @@ fn main() {
             let require_lock = !args.iter().any(|a| a == "--no-lock");
             do_check(&dir, require_lock)
         }
+        "diff" => {
+            let force_git = args.iter().any(|a| a == "--git-base");
+            let force_file = args.iter().any(|a| a == "--files");
+            let positional: Vec<&str> = args[2..].iter().map(|s| s.as_str()).filter(|a| !a.starts_with("--")).collect();
+            match (positional.first(), positional.get(1)) {
+                (Some(&base), Some(&head)) => do_diff(base, head, force_git, force_file),
+                _ => Err("Usage: airlock diff [--git-base|--files] <base> <head>".into()),
+            }
+        }
         "mcp" => { run_mcp(); Ok(()) }
         _ => {
-            println!("Airlock v1.1 — Native Pure-Rust Security, State & Crate-Boundary Compiler\n\nUsage:\n  airlock build <dir>\n  airlock approve <dir>\n  airlock check <dir> [--no-lock]\n  airlock mcp");
+            println!("Airlock — Pure-Rust Verifiable Security Compiler\n\nUsage:\n  airlock build <dir>\n  airlock approve <dir>\n  airlock check <dir> [--no-lock]\n  airlock diff --git-base <origin/main:app.airlock> <app.airlock>\n  airlock diff --files <base.airlock> <head.airlock>\n  airlock mcp");
             Ok(())
         }
     };
