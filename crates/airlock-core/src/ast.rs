@@ -157,6 +157,37 @@ pub struct InvariantDecl {
     pub expr: Expr,
 }
 
+/// Explicit Server<->Server / Client<->Server Wire Choreography ("the invisible island in the middle").
+/// Compiles into: (1) Sender endpoint, (2) Receiver endpoint, and (3) the Explicit Wire Machine
+/// (in-flight buffer, delivery semantics, idempotency dedup, timeout transitions, and swappable transport).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolMsgEdge {
+    pub from: String,
+    pub to: String,
+    pub msg_name: String,
+    pub params: Vec<Param>,
+    pub target_state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolStateDecl {
+    pub name: String,
+    pub terminal: bool,
+    pub edges: Vec<ProtocolMsgEdge>,
+    pub timeout_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolDecl {
+    pub name: String,
+    pub participants: Vec<String>,
+    pub delivery: String, // at_least_once | ordered_fifo | best_effort
+    pub auth: String,     // mtls | session | hmac_webhook | none
+    pub timeout_s: u64,
+    pub initial: String,
+    pub states: Vec<ProtocolStateDecl>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Bool(bool),
@@ -188,6 +219,7 @@ pub struct TopologyAst {
     pub read_policies: Vec<ReadPolicy>,
     pub effects: Vec<EffectDecl>,
     pub machines: Vec<MachineDecl>,
+    pub protocols: Vec<ProtocolDecl>,
     pub invariants: Vec<InvariantDecl>,
 }
 

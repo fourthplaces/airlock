@@ -57,7 +57,7 @@ pub fn compute_schema_hash(ast: &TopologyAst) -> String {
     let canonical = format!("{:?}", (
         &ast.zones, &ast.boundaries, &ast.components, &ast.entities,
         &ast.commands, &ast.command_policies, &ast.read_policies,
-        &ast.effects, &ast.machines, &ast.invariants
+        &ast.effects, &ast.machines, &ast.protocols, &ast.invariants
     ));
     let mut h: u64 = 0xcbf29ce484222325;
     for b in canonical.as_bytes() {

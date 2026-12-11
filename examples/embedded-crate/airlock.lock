@@ -1,9 +1,9 @@
 # AIRLOCK v1.1 SIGNED SECURITY LOCKFILE — DO NOT EDIT MANUALLY!
 version = 1
 app = "embedded-crate"
-schema_hash = "0xed918d2600689d55"
-source_sha256 = "717013c4daabc41effef09fb1e0c612aa6575c4352c6980fc7527a9350f07fc9"
-lock_digest = "e4a9a62b2234d5534635c4cd4d069d09a5db1ba13ad9aff01f3ab87e4d8183a1"
+schema_hash = "0x1496e1ef01b2e919"
+source_sha256 = "d84d6b2830c1f6efb07995bb636943b85fd4f25a0c1571c8cce48324545e51ab"
+lock_digest = "1bd950bc47590c7b9b55803bacb5a60bbc85fa1f17e4a0dd812a03a936b19ad4"
 
 ---TOPOLOGY---
 // Airlock v1.1 Embedded Rust Crate Demo (build.rs zero-ceremony integration!)
@@ -81,6 +81,26 @@ machine SpaceFlow on Space {
   state Open {
     on command CommitWithLease -> same reads [Lease]
   }
+}
+
+// Explicit Middle-Island Wire Protocol ("the invisible island between Omono and Rhizome")
+protocol RollupExchange {
+  participants: [omono, rhizome]
+  delivery: at_least_once
+  auth: mtls
+  timeout_s: 30
+
+  initial: Requested
+  state Requested {
+    omono -> rhizome: FetchRollup(rollup_id: u64, rev: u64) -> Generating
+  }
+  state Generating {
+    rhizome -> omono: RollupReady(rollup_id: u64, rev: u64, sources: u32) -> Committed
+    rhizome -> omono: RollupFailed(rollup_id: u64, rev: u64) -> Aborted
+    on timeout -> Aborted
+  }
+  terminal state Committed {}
+  terminal state Aborted {}
 }
 
 invariant BoundedOtpAttempts { forall a in Account { a.AccountAuth.failed_attempts <= 5 } }

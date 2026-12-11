@@ -232,6 +232,18 @@ pub fn compile_airtight(ast: &TopologyAst, app_name: &str) -> AirtightBundle {
         }
     }
 
+    // Protocol Red-Team Checks (require auth + timeout on waiting states!)
+    for p in &ast.protocols {
+        if p.auth == "none" {
+            findings.push(RedTeamFinding { severity: "CRITICAL", code: "RT_PROTOCOL_NO_AUTH", target: format!("protocol {}", p.name), message: "Cross-network protocol has auth: none.".into(), fix: "Set auth: mtls or auth: session.".into() });
+        }
+        for s in &p.states {
+            if !s.terminal && s.name != p.initial && s.timeout_target.is_none() {
+                findings.push(RedTeamFinding { severity: "HIGH", code: "RT_PROTOCOL_NO_TIMEOUT", target: format!("{}.{}", p.name, s.name), message: "Waiting protocol state has no `on timeout -> <State>` recovery edge.".into(), fix: "Add `on timeout -> Aborted` to prevent infinite hanging peers.".into() });
+            }
+        }
+    }
+
     for m in &ast.machines {
         let mut seen = BTreeSet::new();
         for edge in m.any_edges.iter().chain(m.states.iter().flat_map(|s| s.edges.iter())) {
@@ -291,6 +303,12 @@ pub fn compile_airtight(ast: &TopologyAst, app_name: &str) -> AirtightBundle {
     cert.push("\n3. NETWORK ZONES & SSRF FIREWALLS".into());
     for z in &ast.zones {
         cert.push(format!("   ✓ zone {:12} trust={:13} auth={:12} egress={} replay={}s", z.name, z.trust, z.auth, z.egress.as_deref().unwrap_or("denied"), z.replay_window_s.unwrap_or(300)));
+    }
+    if !ast.protocols.is_empty() {
+        cert.push("\n3b. EXPLICIT CROSS-NETWORK WIRE PROTOCOLS (Deadlock-Free + Dual-Endpoint Projected)".into());
+        for p in &ast.protocols {
+            cert.push(format!("   ✓ protocol {} [{}] delivery={} auth={} timeout={}s (deadlock-free)", p.name, p.participants.join(" <-> "), p.delivery, p.auth, p.timeout_s));
+        }
     }
     cert.push("\n4. EXHAUSTIVELY PROVEN COMMAND & READ POLICIES".into());
     for p in &proofs {

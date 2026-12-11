@@ -24,6 +24,7 @@ fn do_build(dir: &Path) -> Result<(String, usize), String> {
 
     fs::write(dir.join("src/generated.rs"), &art.generated_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("src/wire.rs"), &art.wire_rs).map_err(|e| e.to_string())?;
+    fs::write(dir.join("src/protocols.rs"), &art.protocols_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("src/wasm_abi.rs"), &art.wasm_abi_rs).map_err(|e| e.to_string())?;
     fs::write(dir.join("frontend/client_sdk.ts"), &art.client_sdk_ts).map_err(|e| e.to_string())?;
     fs::write(dir.join("airtight/schema_rls.sql"), &art.schema_rls_sql).map_err(|e| e.to_string())?;

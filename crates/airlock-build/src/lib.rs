@@ -76,6 +76,7 @@ pub fn compile(spec_rel_path: impl AsRef<Path>) {
     fs::create_dir_all(&out_dir).expect("create OUT_DIR/airlock");
     fs::write(out_dir.join("generated.rs"), &compiled.generated_rs).expect("write generated.rs");
     fs::write(out_dir.join("wire.rs"), &compiled.wire_rs).expect("write wire.rs");
+    fs::write(out_dir.join("protocols.rs"), &compiled.protocols_rs).expect("write protocols.rs");
     fs::write(out_dir.join("wasm_abi.rs"), &compiled.wasm_abi_rs).expect("write wasm_abi.rs");
     fs::write(out_dir.join("client_sdk.ts"), &compiled.client_sdk_ts).expect("write client_sdk.ts");
     fs::write(out_dir.join("schema_rls.sql"), &compiled.schema_rls_sql).expect("write schema_rls.sql");

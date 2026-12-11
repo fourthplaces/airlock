@@ -171,6 +171,7 @@ impl Parser {
             else if self.at_kw("policy") { self.parse_policy(&mut ast)?; }
             else if self.at_kw("effect") { ast.effects.push(self.parse_effect(anns)?); }
             else if self.at_kw("machine") { ast.machines.push(self.parse_machine()?); }
+            else if self.at_kw("protocol") { ast.protocols.push(self.parse_protocol()?); }
             else if self.at_kw("invariant") { ast.invariants.push(self.parse_invariant()?); }
             else {
                 let k = self.peek();
@@ -466,6 +467,65 @@ impl Parser {
         }
         self.expect(TokKind::Punc, "}")?;
         Ok(MachineDecl { name, target, initial, states, any_edges })
+    }
+
+    fn parse_protocol(&mut self) -> Result<ProtocolDecl, String> {
+        self.expect(TokKind::Ident, "protocol")?;
+        let name = self.expect_ident()?;
+        self.expect(TokKind::Punc, "{")?;
+        let mut participants = Vec::new();
+        let mut delivery = "at_least_once".to_string();
+        let mut auth = "mtls".to_string();
+        let mut timeout_s = 30u64;
+        let mut initial = String::new();
+        let mut states = Vec::new();
+        while !self.at_punc("}") && self.peek().kind != TokKind::Eof {
+            if self.at_kw("participants") {
+                self.next(); self.expect(TokKind::Punc, ":")?; participants = self.parse_str_list()?;
+            } else if self.at_kw("delivery") {
+                self.next(); self.expect(TokKind::Punc, ":")?; delivery = self.next().val;
+            } else if self.at_kw("auth") {
+                self.next(); self.expect(TokKind::Punc, ":")?; auth = self.next().val;
+            } else if self.at_kw("timeout_s") {
+                self.next(); self.expect(TokKind::Punc, ":")?; timeout_s = self.next().val.parse().unwrap_or(30);
+            } else if self.at_kw("initial") {
+                self.next(); self.expect(TokKind::Punc, ":")?; initial = self.expect_ident()?;
+            } else if self.at_kw("terminal") || self.at_kw("state") {
+                let terminal = if self.at_kw("terminal") { self.next(); true } else { false };
+                self.expect(TokKind::Ident, "state")?;
+                let sname = self.expect_ident()?;
+                self.expect(TokKind::Punc, "{")?;
+                let mut edges = Vec::new();
+                let mut timeout_target = None;
+                while !self.at_punc("}") && self.peek().kind != TokKind::Eof {
+                    if self.at_kw("on") {
+                        self.next();
+                        self.expect(TokKind::Ident, "timeout")?;
+                        self.expect(TokKind::Op, "->")?;
+                        timeout_target = Some(self.expect_ident()?);
+                    } else {
+                        let from = self.expect_ident()?;
+                        self.expect(TokKind::Op, "->")?;
+                        let to = self.expect_ident()?;
+                        self.expect(TokKind::Punc, ":")?;
+                        let msg_name = self.expect_ident()?;
+                        let params = self.parse_param_list()?;
+                        self.expect(TokKind::Op, "->")?;
+                        let target_state = self.expect_ident()?;
+                        edges.push(ProtocolMsgEdge { from, to, msg_name, params, target_state });
+                    }
+                    if self.at_punc(";") || self.at_punc(",") { self.next(); }
+                }
+                self.expect(TokKind::Punc, "}")?;
+                states.push(ProtocolStateDecl { name: sname, terminal, edges, timeout_target });
+            } else {
+                let k = self.peek();
+                return Err(format!("{}:{}:{}: Unexpected '{}' in protocol {}", self.file, k.line, k.col, k.val, name));
+            }
+            if self.at_punc(",") { self.next(); }
+        }
+        self.expect(TokKind::Punc, "}")?;
+        Ok(ProtocolDecl { name, participants, delivery, auth, timeout_s, initial, states })
     }
 
     fn parse_edge(&mut self) -> Result<EdgeDecl, String> {

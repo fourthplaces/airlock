@@ -75,4 +75,24 @@ machine SpaceFlow on Space {
   }
 }
 
+// Explicit Middle-Island Wire Protocol ("the invisible island between Omono and Rhizome")
+protocol RollupExchange {
+  participants: [omono, rhizome]
+  delivery: at_least_once
+  auth: mtls
+  timeout_s: 30
+
+  initial: Requested
+  state Requested {
+    omono -> rhizome: FetchRollup(rollup_id: u64, rev: u64) -> Generating
+  }
+  state Generating {
+    rhizome -> omono: RollupReady(rollup_id: u64, rev: u64, sources: u32) -> Committed
+    rhizome -> omono: RollupFailed(rollup_id: u64, rev: u64) -> Aborted
+    on timeout -> Aborted
+  }
+  terminal state Committed {}
+  terminal state Aborted {}
+}
+
 invariant BoundedOtpAttempts { forall a in Account { a.AccountAuth.failed_attempts <= 5 } }

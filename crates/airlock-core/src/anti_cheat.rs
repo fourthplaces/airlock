@@ -128,5 +128,17 @@ pub fn check_topology_anti_cheat(before: &TopologyAst, after: &TopologyAst) -> V
         }
     }
 
+    // 8. Explicit Server<->Server Protocol Wire Ratchet
+    let after_protos: BTreeMap<&str, &ProtocolDecl> = after.protocols.iter().map(|p| (p.name.as_str(), p)).collect();
+    for bp in &before.protocols {
+        let Some(ap) = after_protos.get(bp.name.as_str()) else {
+            violations.push(format!("AC_PROTOCOL_DROPPED: Protocol '{}' was removed", bp.name));
+            continue;
+        };
+        if bp.auth != "none" && ap.auth == "none" {
+            violations.push(format!("AC_PROTOCOL_AUTH_STRIPPED: Protocol '{}' dropped auth '{}'", bp.name, bp.auth));
+        }
+    }
+
     violations
 }
