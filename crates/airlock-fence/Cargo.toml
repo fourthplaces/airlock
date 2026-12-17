@@ -1,0 +1,14 @@
+[package]
+name = "airlock-fence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional macOS Seatbelt (sandbox-exec) kernel fence & live canary probe runner driven directly from trust.toml [fence] blocks (for Mothership and shell-capable agents)."
+
+[dependencies]
+airlock-gate = { path = "../airlock-gate" }
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+webpki-roots = "1"

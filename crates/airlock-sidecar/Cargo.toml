@@ -1,0 +1,11 @@
+[package]
+name = "airlock-sidecar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embeddable Human-in-the-Loop Sidecar UI (Behind-the-Curtain editor, QA pool quorum, SMS preview, live trust diff) backed by airlock-gate."
+
+[dependencies]
+airlock-gate = { path = "../airlock-gate" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

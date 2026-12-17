@@ -1,262 +1,568 @@
-#![forbid(unsafe_code)]
-//! Native zero-dependency `airlock` CLI + PR Security Diff Gate (`airlock diff`) + MCP server (`airlock mcp`).
+//! The `airlock` CLI — Outer Fortress Launcher, Ed25519 Trust Ratchet, Live Canaries & Audit Verifier:
+//!   airlock keygen       [--signer <name>] [--key-file <path>]
+//!   airlock sign         <trust.toml> [--lock <file>] [--root <dir>] [--key-file <path>]
+//!   airlock check        <trust.toml> [--lock <file>] [--root <dir>] [--pubkey <ed25519:...>]
+//!   airlock run          --trust <trust.toml> [--lock <file>] [--root <dir>] [--audit-log <file>] -- <cmd> [args...]
+//!   airlock test-walls   <trust.toml>
+//!   airlock verify-audit <audit.jsonl>
+//!   airlock audit        <dir-of-pages-json>
+//!   airlock dev          <trust.toml> [--port 4180] [--key-file <path>]
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use airlock_core::{anti_cheat, compile_all, lockfile::Lockfile, parser, purity};
+use std::process::ExitCode;
 
-fn app_name_from(dir: &Path) -> String {
-    dir.file_name().and_then(|s| s.to_str()).unwrap_or("app").to_string()
+use airlock_fence::proxy::DomainHoldMode;
+use airlock_fence::{ensure_ambient_files, run_fenced_command, RunOptions};
+use airlock_gate::{
+    bar, hash_protected_paths, verify_audit_chain, verify_protected_files, OperatorKeypair,
+    OperatorPubkey, RatchetVerdict, TrustManifest,
+};
+
+fn default_lock_path(toml_path: &Path) -> PathBuf {
+    let mut p = toml_path.to_path_buf();
+    let stem = toml_path.file_stem().and_then(|s| s.to_str()).unwrap_or("trust");
+    let clean = stem.strip_suffix(".trust").unwrap_or(stem);
+    p.set_file_name(format!("{clean}.trust.lock"));
+    p
 }
 
-fn do_build(dir: &Path) -> Result<(String, usize), String> {
-    let app = app_name_from(dir);
-    let src = fs::read_to_string(dir.join("app.airlock")).map_err(|e| format!("read app.airlock: {}", e))?;
-    let ast = parser::parse_topology(&src, "app.airlock")?;
-    let art = compile_all(&ast, &app)?;
-
-    fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(dir.join("frontend")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(dir.join("airtight")).map_err(|e| e.to_string())?;
-
-    fs::write(dir.join("src/generated.rs"), &art.generated_rs).map_err(|e| e.to_string())?;
-    fs::write(dir.join("src/wire.rs"), &art.wire_rs).map_err(|e| e.to_string())?;
-    fs::write(dir.join("src/protocols.rs"), &art.protocols_rs).map_err(|e| e.to_string())?;
-    fs::write(dir.join("src/wasm_abi.rs"), &art.wasm_abi_rs).map_err(|e| e.to_string())?;
-    fs::write(dir.join("frontend/client_sdk.ts"), &art.client_sdk_ts).map_err(|e| e.to_string())?;
-    fs::write(dir.join("airtight/schema_rls.sql"), &art.schema_rls_sql).map_err(|e| e.to_string())?;
-    fs::write(dir.join("airtight/policy_proofs.smt2"), &art.airtight.smt2).map_err(|e| e.to_string())?;
-    fs::write(dir.join("airtight/sandbox.wit"), &art.airtight.wit).map_err(|e| e.to_string())?;
-    fs::write(dir.join("airtight/SAFETY_CERTIFICATE.txt"), &art.airtight.certificate).map_err(|e| e.to_string())?;
-
-    Ok((art.schema_hash, art.airtight.findings.len()))
-}
-
-fn do_approve(dir: &Path, force: bool) -> Result<(), String> {
-    let app = app_name_from(dir);
-    let src = fs::read_to_string(dir.join("app.airlock")).map_err(|e| format!("read app.airlock: {}", e))?;
-    let ast = parser::parse_topology(&src, "app.airlock")?;
-    let art = compile_all(&ast, &app)?;
-    println!("{}", art.airtight.certificate);
-    if !art.airtight.findings.is_empty() && !force {
-        return Err(format!("Cannot approve: {} unresolved Red-Team findings", art.airtight.findings.len()));
-    }
-    let lf = Lockfile::create(&app, &ast, &src);
-    fs::write(dir.join("airlock.lock"), lf.to_toml_text()).map_err(|e| e.to_string())?;
-    println!("\n✅ APPROVED & LOCKED -> {}/airlock.lock (schema={}, digest={}...)", dir.display(), lf.schema_hash, &lf.lock_digest[..16]);
-    println!("   Tip: protect `airlock.lock` with GitHub CODEOWNERS and run `airlock diff --git-base origin/main:<spec> <spec>` in CI.");
-    Ok(())
-}
-
-/// Reads strictly from `git show <ref:path>` — NEVER falls back to local filesystem (closes G1 filename spoofing!).
-fn read_git_ref_strict(git_spec: &str) -> Result<String, String> {
-    if !git_spec.contains(':') {
-        return Err(format!("invalid git refspec '{}' (expected '<ref>:<path>', e.g. 'origin/main:app.airlock')", git_spec));
-    }
-    let out = Command::new("git").args(["show", git_spec]).output()
-        .map_err(|e| format!("git show {}: {}", git_spec, e))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
-    } else {
-        Err(format!("git show {} failed: {}", git_spec, String::from_utf8_lossy(&out.stderr).trim()))
-    }
-}
-
-/// CI / PR Semantic Security Diff Gate: compares `<base>` vs `<head>` and fails non-zero on any security regression!
-fn do_diff(base_spec: &str, head_spec: &str, force_git_base: bool, force_file_base: bool) -> Result<(), String> {
-    let base_src = if force_git_base || (!force_file_base && base_spec.contains(':')) {
-        // Always resolve colon refspecs through git, NEVER local filesystem (closes G1!).
-        read_git_ref_strict(base_spec)?
-    } else {
-        fs::read_to_string(base_spec).map_err(|e| format!("read {}: {}", base_spec, e))?
-    };
-    let head_src = fs::read_to_string(head_spec).map_err(|e| format!("read {}: {}", head_spec, e))?;
-    let base_ast = parser::parse_topology(&base_src, base_spec)?;
-    let head_ast = parser::parse_topology(&head_src, head_spec)?;
-
-    let viols = anti_cheat::check_topology_anti_cheat(&base_ast, &head_ast);
-    println!("🛡️  AIRLOCK PR SECURITY DIFF: {} -> {}", base_spec, head_spec);
-    if viols.is_empty() {
-        println!("✅ ZERO SECURITY REGRESSIONS (all policies, invariants, secrets, zones, and boundaries preserved or tightened)");
-        Ok(())
-    } else {
-        println!("🚨 {} SECURITY REGRESSION(S) DETECTED:", viols.len());
-        for (i, v) in viols.iter().enumerate() {
-            println!("  {}. {}", i + 1, v);
-        }
-        Err(format!("PR Security Diff failed with {} regression(s)", viols.len()))
-    }
-}
-
-fn do_check(dir: &Path, require_lock: bool) -> Result<(), String> {
-    let app = app_name_from(dir);
-    let src = fs::read_to_string(dir.join("app.airlock")).map_err(|e| format!("read app.airlock: {}", e))?;
-    let ast = parser::parse_topology(&src, "app.airlock")?;
-    let art = compile_all(&ast, &app)?;
-
-    let mut errors = Vec::new();
-    println!("  ✔ parse & compile: OK (schema={})", art.schema_hash);
-
-    if art.airtight.findings.is_empty() {
-        println!("  ✔ red-team: 0 findings");
-    } else {
-        for f in &art.airtight.findings {
-            errors.push(format!("RED_TEAM [{}] {} ({}): {}", f.severity, f.code, f.target, f.message));
+fn default_key_path() -> PathBuf {
+    if let Ok(explicit) = env::var("AIRLOCK_KEY_FILE") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
         }
     }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".config/airlock/operator.key")
+}
 
-    // Lockfile semantic security ratchet
-    let lock_path = dir.join("airlock.lock");
-    if require_lock {
-        match fs::read_to_string(&lock_path) {
-            Err(_) => errors.push("LOCK_MISSING: Run `airlock approve <dir>` first".into()),
-            Ok(txt) => match Lockfile::parse(&txt) {
-                Err(e) => errors.push(e),
-                Ok(lf) => {
-                    let before = parser::parse_topology(&lf.topology_source, "airlock.lock")?;
-                    let viols = anti_cheat::check_topology_anti_cheat(&before, &ast);
-                    if viols.is_empty() { println!("  ✔ airlock.lock: OK (semantic ratchet verified)"); }
-                    else { errors.extend(viols); }
-                }
+fn default_audit_path(workflow: &str) -> PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let safe_wf: String = workflow
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    // Stored inside ~/.config/airlock/audit/ which is unconditionally kernel-sealed from all sandboxes
+    PathBuf::from(home)
+        .join(".config/airlock/audit")
+        .join(format!("{safe_wf}-{}.jsonl", std::process::id()))
+}
+
+fn find_flag(args: &[String], start_idx: usize, flag: &str) -> Option<String> {
+    let mut i = start_idx;
+    while i + 1 < args.len() {
+        if args[i] == "--" {
+            break;
+        }
+        if args[i] == flag {
+            return Some(args[i + 1].clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_flag(args: &[String], start_idx: usize, flag: &str) -> bool {
+    for a in &args[start_idx..] {
+        if a == "--" {
+            break;
+        }
+        if a == flag {
+            return true;
+        }
+    }
+    false
+}
+
+fn default_ambient_trust_path() -> PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".config/airlock/mothership.ambient.trust.toml")
+}
+
+fn usage() {
+    eprintln!(
+        "airlock v0.3 — Outer Fortress Sandbox, Ed25519 Trust Ratchet, Egress/LLM Proxy & Audit Flight Recorder\n\
+         Usage:\n\
+         \x20 airlock ensure-ready [--trust file] [--key-file path]                     Zero-config first-boot setup (auto keygen + signed ambient trust.toml)\n\
+         \x20 airlock keygen       [--signer name] [--key-file path]                    Generate Ed25519 operator keypair (0600 outside repos)\n\
+         \x20 airlock sign         <trust.toml> [--lock file] [--root dir] [--key-file] Sign Ed25519 trust.lock (sealing protected_files)\n\
+         \x20 airlock check        <trust.toml> [--lock file] [--root dir] [--pubkey k] Fail-closed Ed25519 lock & protected_files verification\n\
+         \x20 airlock run          --trust <trust.toml> [--lock f] [--root d] [--audit-log f] [--allow-unsigned] -- <cmd> [args...]\n\
+         \x20 airlock test-walls   <trust.toml>                                         Run 10 live macOS kernel + egress proxy + audit probes\n\
+         \x20 airlock verify-audit <audit.jsonl>                                        Cryptographically verify tamper-evident AI audit log\n\
+         \x20 airlock audit        <dir>                                                Measure calibrated bar flags over *.pages.json\n\
+         \x20 airlock dev          <trust.toml> [--port 4180] [--key-file path]         Launch authenticated Ed25519 Approvals Sidecar UI"
+    );
+}
+
+fn resolve_trusted_pubkeys(
+    args: &[String],
+    start_idx: usize,
+    manifest: &TrustManifest,
+) -> Result<Vec<OperatorPubkey>, String> {
+    let mut keys = manifest.parsed_operator_pubkeys()?;
+    if let Some(pk_str) = find_flag(args, start_idx, "--pubkey") {
+        let pk = OperatorPubkey::parse(&pk_str)?;
+        if !keys.iter().any(|k| k == &pk) {
+            keys.push(pk);
+        }
+    }
+    if keys.is_empty() {
+        let key_path = find_flag(args, start_idx, "--key-file")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_key_path);
+        if key_path.exists() {
+            if let Ok(kp) = OperatorKeypair::load_from_file(&key_path) {
+                keys.push(kp.pubkey());
             }
         }
     }
+    Ok(keys)
+}
 
-    // Tokenizer Purity gate on src/handlers.rs
-    let h_path = dir.join("src/handlers.rs");
-    if h_path.exists() {
-        let h_src = fs::read_to_string(&h_path).unwrap_or_default();
-        let pur = purity::check_rust_purity(&h_src, "src/handlers.rs");
-        if pur.is_empty() { println!("  ✔ purity: OK"); } else { errors.extend(pur); }
+fn verify_manifest_and_lock(
+    toml_path: &Path,
+    lock_path: &Path,
+    root_dir: &Path,
+    args: &[String],
+    start_idx: usize,
+    allow_unsigned: bool,
+) -> Result<TrustManifest, (ExitCode, String)> {
+    let toml_src = fs::read_to_string(toml_path)
+        .map_err(|e| (ExitCode::from(1), format!("failed to read `{}`: {e}", toml_path.display())))?;
+    let manifest = TrustManifest::from_toml(&toml_src)
+        .map_err(|e| (ExitCode::from(1), format!("ERROR: {e}")))?;
+
+    if !lock_path.exists() {
+        if allow_unsigned {
+            eprintln!("WARNING: running UNSIGNED `{}` (--allow-unsigned enabled)", toml_path.display());
+            return Ok(manifest);
+        }
+        return Err((
+            ExitCode::from(4),
+            format!(
+                "FAIL-CLOSED: missing signed `{}`. Run `airlock keygen` (once) and `airlock sign {}`.",
+                lock_path.display(),
+                toml_path.display()
+            ),
+        ));
     }
 
-    // Unified Crate Boundary Walls
-    let walls = purity::check_boundary_walls(dir, &ast.boundaries);
-    if walls.is_empty() {
-        println!("  ✔ boundary-walls: OK ({} walls checked)", ast.boundaries.len());
-    } else {
-        errors.extend(walls);
+    let lock_src = fs::read_to_string(lock_path)
+        .map_err(|e| (ExitCode::from(1), format!("failed to read `{}`: {e}", lock_path.display())))?;
+    let trusted_pubkeys = resolve_trusted_pubkeys(args, start_idx, &manifest)
+        .map_err(|e| (ExitCode::from(1), e))?;
+    let signed = TrustManifest::parse_lockfile_full(&lock_src, &trusted_pubkeys)
+        .map_err(|e| (ExitCode::from(4), format!("LOCKFILE ERROR ({}): {e}", lock_path.display())))?;
+
+    let prot_violations =
+        verify_protected_files(root_dir, &signed.protected_hashes, &manifest.protected_files);
+    if !prot_violations.is_empty() {
+        let mut msg = String::from("PROTECTED GUARD FILES — BLOCKED (operator Ed25519 re-sign required):\n");
+        for v in &prot_violations {
+            msg.push_str(&format!("  • {v}\n"));
+        }
+        return Err((ExitCode::from(3), msg));
+    }
+    if let RatchetVerdict::Widened(_) = manifest.diff_against(&signed.manifest) {
+        return Err((ExitCode::from(3), manifest.render_plain_english_diff(&signed.manifest)));
+    }
+    Ok(manifest)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        usage();
+        return ExitCode::from(2);
     }
 
-    // Fresh in-memory Z3 SMT verification (pipes freshly compiled SMT2 via stdin, verifies exit=0 & exact UNSAT count!)
-    if art.airtight.smt_theorem_count > 0 {
-        match Command::new("z3").arg("-in").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-            Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(art.airtight.smt2.as_bytes());
+    match args[1].as_str() {
+        "ensure-ready" => {
+            let signer = find_flag(&args, 2, "--signer")
+                .or_else(|| env::var("USER").ok())
+                .unwrap_or_else(|| "operator".to_string());
+            let key_path = find_flag(&args, 2, "--key-file")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_key_path);
+            let trust_path = find_flag(&args, 2, "--trust")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_ambient_trust_path);
+            match ensure_ambient_files(&trust_path, &key_path, &signer) {
+                Ok((tp, lp)) => {
+                    println!("{}", tp.display());
+                    eprintln!("airlock ready: trust={} lock={}", tp.display(), lp.display());
+                    ExitCode::SUCCESS
                 }
-                match child.wait_with_output() {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        let sat_count = stdout.lines().filter(|l| l.trim() == "sat").count();
-                        let unsat_count = stdout.lines().filter(|l| l.trim() == "unsat").count();
-                        let has_err = !out.status.success()
-                            || stdout.contains("(error")
-                            || !stderr.trim().is_empty();
-                        if has_err {
-                            errors.push(format!("Z3_ERROR: z3 failed (exit={:?}): {} {}", out.status.code(), stdout.trim(), stderr.trim()));
-                        } else if sat_count > 0 {
-                            errors.push(format!("Z3_COUNTEREXAMPLE: {} policy theorem(s) returned SAT!", sat_count));
-                        } else if unsat_count != art.airtight.smt_theorem_count {
-                            errors.push(format!("Z3_INCOMPLETE: expected {} UNSAT theorems, got {}", art.airtight.smt_theorem_count, unsat_count));
-                        } else {
-                            println!("  ✔ z3-smt: OK ({}/{} theorems UNSAT)", unsat_count, art.airtight.smt_theorem_count);
-                        }
-                    }
-                    Err(e) => errors.push(format!("Z3_EXEC_ERROR: {}", e)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
                 }
             }
-            Err(_) => {
+        }
+
+        "keygen" => {
+            let signer = find_flag(&args, 2, "--signer").unwrap_or_else(|| "craig".to_string());
+            let key_path = find_flag(&args, 2, "--key-file")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_key_path);
+            let kp = match OperatorKeypair::generate(&signer) {
+                Ok(k) => k,
+                Err(e) => { eprintln!("error: {e}"); return ExitCode::from(1); }
+            };
+            if let Err(e) = kp.save_to_file(&key_path) {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+            println!("GENERATED Ed25519 operator keypair for `{signer}`:");
+            println!("  Private key (0600, keep outside repos): {}", key_path.display());
+            println!("  Public key  (pin in trust.toml):        {}", kp.pubkey().to_encoded());
+            println!("\nAdd to trust.toml:\n  operator_pubkeys = [\"{}\"]", kp.pubkey().to_encoded());
+            ExitCode::SUCCESS
+        }
+
+        "check" => {
+            if args.len() < 3 {
+                usage();
+                return ExitCode::from(2);
+            }
+            let toml_path = PathBuf::from(&args[2]);
+            let lock_path = find_flag(&args, 3, "--lock")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_lock_path(&toml_path));
+            let root_dir = find_flag(&args, 3, "--root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let toml_src = match fs::read_to_string(&toml_path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
+            };
+            let manifest = match TrustManifest::from_toml(&toml_src) {
+                Ok(m) => m,
+                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
+            };
+            println!("{}\n", manifest.render_summary_card());
+
+            if !lock_path.exists() {
+                eprintln!(
+                    "LOCKFILE: UNSIGNED (missing `{}`). Fail-closed: run `airlock sign {}` after reviewing.",
+                    lock_path.display(),
+                    toml_path.display()
+                );
+                return ExitCode::from(4);
+            }
+            let lock_src = match fs::read_to_string(&lock_path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", lock_path.display()); return ExitCode::from(1); }
+            };
+            let trusted_pubkeys = match resolve_trusted_pubkeys(&args, 3, &manifest) {
+                Ok(k) => k,
+                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
+            };
+            let signed = match TrustManifest::parse_lockfile_full(&lock_src, &trusted_pubkeys) {
+                Ok(x) => x,
+                Err(e) => { eprintln!("LOCKFILE ERROR ({}): {e}", lock_path.display()); return ExitCode::from(4); }
+            };
+            print!("{}", manifest.render_plain_english_diff(&signed.manifest));
+            let prot_violations =
+                verify_protected_files(&root_dir, &signed.protected_hashes, &manifest.protected_files);
+            if !prot_violations.is_empty() {
+                println!("\nPROTECTED GUARD FILES — BLOCKED (operator Ed25519 re-sign required):");
+                for v in &prot_violations {
+                    println!("  • {v}");
+                }
+                return ExitCode::from(3);
+            } else if !signed.protected_hashes.is_empty() {
                 println!(
-                    "  • z3-smt: skipped (`z3` binary not on PATH; finite-domain table checked {} policies)",
-                    art.airtight.policy_proofs.len()
+                    "Protected guard files: {} file(s) verified intact (signed by `{}` · {}).",
+                    signed.protected_hashes.len(),
+                    signed.signer,
+                    &signed.pubkey.to_encoded()[..22]
                 );
             }
-        }
-    }
-
-    if errors.is_empty() {
-        println!("\n✅ AIRLOCK CHECK PASSED [{}] (schema={})", app, art.schema_hash);
-        Ok(())
-    } else {
-        Err(errors.join("\n"))
-    }
-}
-
-fn json_esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "")
-}
-
-fn run_mcp() {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines().flatten() {
-        let t = line.trim();
-        if t.is_empty() { continue; }
-        let id = t.split("\"id\":").nth(1)
-            .map(|r| r.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '"').collect::<String>())
-            .unwrap_or_else(|| "1".into());
-        if t.contains("\"method\":\"initialize\"") || t.contains("\"method\": \"initialize\"") {
-            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"airlock-mcp-rust\",\"version\":\"1.2.0\"}}}}}}", id);
-        } else if t.contains("\"method\":\"tools/list\"") || t.contains("\"method\": \"tools/list\"") {
-            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"airlock_spec_guide\",\"description\":\"Airlock verifiable security grammar & boundary guide\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"airlock_check\",\"description\":\"Run full Airlock security verification gate (including lockfile ratchet) on a project dir\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"dir\":{{\"type\":\"string\"}}}},\"required\":[\"dir\"]}}}}]}}}}", id);
-        } else if t.contains("\"airlock_spec_guide\"") {
-            let guide = "Airlock Verifiable Security DSL: network { zone ... }, boundary <name> { path, reaches, forbids }, component/entity, policy command, policy read, machine (with scoped reads:[...] & Reject/RejectCommit), protocol, invariant.";
-            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}", id, json_esc(guide));
-        } else if t.contains("\"airlock_check\"") {
-            let dir = t.split("\"dir\"").nth(1)
-                .and_then(|r| r.split('"').nth(1))
-                .unwrap_or(".");
-            // Enforce airlock.lock in MCP too (closes G2!)
-            let msg = match do_check(Path::new(dir), true) {
-                Ok(()) => format!("AIRLOCK CHECK PASSED for {}", dir),
-                Err(e) => format!("AIRLOCK CHECK FAILED: {}", e),
-            };
-            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}", id, json_esc(&msg));
-        }
-        let _ = stdout.flush();
-    }
-}
-
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
-    let res = match cmd {
-        "build" => {
-            let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
-            do_build(&dir).map(|(h, f)| println!("AIRLOCK RUST BUILD OK [{}] schema={} red_team_findings={}", app_name_from(&dir), h, f))
-        }
-        "approve" => {
-            let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
-            let force = args.iter().any(|a| a == "--force-red-team");
-            do_approve(&dir, force)
-        }
-        "check" => {
-            let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
-            let require_lock = !args.iter().any(|a| a == "--no-lock");
-            do_check(&dir, require_lock)
-        }
-        "diff" => {
-            let force_git = args.iter().any(|a| a == "--git-base");
-            let force_file = args.iter().any(|a| a == "--files");
-            let positional: Vec<&str> = args[2..].iter().map(|s| s.as_str()).filter(|a| !a.starts_with("--")).collect();
-            match (positional.first(), positional.get(1)) {
-                (Some(&base), Some(&head)) => do_diff(base, head, force_git, force_file),
-                _ => Err("Usage: airlock diff [--git-base|--files] <base> <head>".into()),
+            match manifest.diff_against(&signed.manifest) {
+                RatchetVerdict::Widened(_) => ExitCode::from(3),
+                _ => ExitCode::SUCCESS,
             }
         }
-        "mcp" => { run_mcp(); Ok(()) }
-        _ => {
-            println!("Airlock — Pure-Rust Verifiable Security Compiler\n\nUsage:\n  airlock build <dir>\n  airlock approve <dir>\n  airlock check <dir> [--no-lock]\n  airlock diff --git-base <origin/main:app.airlock> <app.airlock>\n  airlock diff --files <base.airlock> <head.airlock>\n  airlock mcp");
-            Ok(())
+
+        "sign" => {
+            if args.len() < 3 {
+                usage();
+                return ExitCode::from(2);
+            }
+            let toml_path = PathBuf::from(&args[2]);
+            let lock_path = find_flag(&args, 3, "--lock")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_lock_path(&toml_path));
+            let root_dir = find_flag(&args, 3, "--root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let key_path = find_flag(&args, 3, "--key-file")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_key_path);
+
+            let kp = match OperatorKeypair::load_from_file(&key_path) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!(
+                        "ERROR loading operator key `{}`: {e}\nRun `airlock keygen` first to create an Ed25519 operator key outside your repos.",
+                        key_path.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            let toml_src = match fs::read_to_string(&toml_path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
+            };
+            let manifest = match TrustManifest::from_toml(&toml_src) {
+                Ok(m) => m,
+                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
+            };
+            let protected_hashes = match hash_protected_paths(&root_dir, &manifest.protected_files) {
+                Ok(h) => h,
+                Err(e) => { eprintln!("PROTECTED PATH ERROR: {e}"); return ExitCode::from(1); }
+            };
+            println!("{}\n", manifest.render_summary_card());
+            let lock = manifest.to_lockfile_with_protected(&protected_hashes, &kp);
+            if let Err(e) = fs::write(&lock_path, lock) {
+                eprintln!("error: failed to write `{}`: {e}", lock_path.display());
+                return ExitCode::from(1);
+            }
+            println!(
+                "SIGNED (Ed25519): wrote `{}` by `{}` ({}) · {} protected file(s) sealed · sha256:{}.",
+                lock_path.display(),
+                kp.signer_id(),
+                kp.pubkey().to_encoded(),
+                protected_hashes.len(),
+                &manifest.digest()[..12]
+            );
+            ExitCode::SUCCESS
         }
-    };
-    if let Err(e) = res {
-        eprintln!("❌ {}", e);
-        std::process::exit(1);
+
+        "run" => {
+            let ambient = has_flag(&args, 2, "--ambient");
+            let toml_path = if let Some(trust_str) = find_flag(&args, 2, "--trust") {
+                PathBuf::from(trust_str)
+            } else if ambient {
+                let signer = env::var("USER").unwrap_or_else(|_| "operator".to_string());
+                let key_path = find_flag(&args, 2, "--key-file")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(default_key_path);
+                let trust_path = default_ambient_trust_path();
+                match ensure_ambient_files(&trust_path, &key_path, &signer) {
+                    Ok((tp, _)) => tp,
+                    Err(e) => {
+                        eprintln!("AIRLOCK AMBIENT INIT FAILED: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                eprintln!("error: `airlock run` requires `--trust <trust.toml>` or `--ambient`");
+                usage();
+                return ExitCode::from(2);
+            };
+            let Some(sep_idx) = args.iter().position(|a| a == "--") else {
+                eprintln!("error: `airlock run` requires `-- <cmd> [args...]`");
+                usage();
+                return ExitCode::from(2);
+            };
+            if sep_idx + 1 >= args.len() {
+                eprintln!("error: missing command after `--`");
+                return ExitCode::from(2);
+            }
+            let lock_path = find_flag(&args, 2, "--lock")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_lock_path(&toml_path));
+            let root_dir = find_flag(&args, 2, "--root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let allow_unsigned = has_flag(&args, 2, "--allow-unsigned");
+
+            let manifest = match verify_manifest_and_lock(
+                &toml_path,
+                &lock_path,
+                &root_dir,
+                &args,
+                2,
+                allow_unsigned,
+            ) {
+                Ok(m) => m,
+                Err((code, msg)) => {
+                    eprintln!("{msg}");
+                    return code;
+                }
+            };
+
+            let audit_log_path = find_flag(&args, 2, "--audit-log")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_audit_path(&manifest.workflow));
+
+            let domain_hold_mode = if has_flag(&args, 2, "--ask-domains") {
+                DomainHoldMode::NativeMacOsPrompt {
+                    timeout: std::time::Duration::from_secs(60),
+                }
+            } else {
+                DomainHoldMode::DenyImmediate
+            };
+
+            let opts = RunOptions {
+                work_dir: root_dir,
+                audit_log_path,
+                domain_hold_mode,
+                cmd: args[sep_idx + 1].clone(),
+                args: args[sep_idx + 2..].to_vec(),
+            };
+            match run_fenced_command(&manifest, &opts) {
+                Ok(code) => ExitCode::from((code & 0xff) as u8),
+                Err(e) => {
+                    eprintln!("AIRLOCK RUN FAILED: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+
+        "test-walls" => {
+            if args.len() < 3 {
+                usage();
+                return ExitCode::from(2);
+            }
+            let toml_path = PathBuf::from(&args[2]);
+            let toml_src = match fs::read_to_string(&toml_path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
+            };
+            let manifest = match TrustManifest::from_toml(&toml_src) {
+                Ok(m) => m,
+                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
+            };
+            match airlock_fence::run_live_wall_tests(&manifest) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::from(1),
+                Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+            }
+        }
+
+        "verify-audit" => {
+            if args.len() < 3 {
+                usage();
+                return ExitCode::from(2);
+            }
+            let path = PathBuf::from(&args[2]);
+            match verify_audit_chain(&path) {
+                Ok((count, tip)) => {
+                    println!(
+                        "AUDIT CHAIN VERIFIED: `{}` · {count} entries intact · tip=sha256:{}",
+                        path.display(),
+                        &tip[..16]
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("AUDIT VERIFICATION FAILED: {e}");
+                    ExitCode::from(4)
+                }
+            }
+        }
+
+        "audit" => {
+            if args.len() < 3 {
+                usage();
+                return ExitCode::from(2);
+            }
+            let dir = Path::new(&args[2]);
+            let mut entries: Vec<_> = match fs::read_dir(dir) {
+                Ok(rd) => rd
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".pages.json")))
+                    .collect(),
+                Err(e) => { eprintln!("error: failed to read dir `{}`: {e}", dir.display()); return ExitCode::from(1); }
+            };
+            entries.sort();
+
+            let mut real_sites = 0usize;
+            let mut real_pages = 0usize;
+            let mut flagged_pages = 0usize;
+            let mut by_rule: BTreeMap<&'static str, usize> = BTreeMap::new();
+            let mut samples = Vec::new();
+
+            for path in entries {
+                let Ok(raw) = fs::read_to_string(&path) else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+                if v["made_up"].as_bool() == Some(true) {
+                    continue;
+                }
+                real_sites += 1;
+                let fname = path.file_name().unwrap().to_string_lossy().to_string();
+                let pages: Vec<&serde_json::Value> = match &v["pages"] {
+                    serde_json::Value::Array(a) => a.iter().collect(),
+                    serde_json::Value::Object(m) => m.values().collect(),
+                    _ => vec![],
+                };
+                for p in pages {
+                    real_pages += 1;
+                    let flags = bar::audit_broadsheet_page(&fname, p);
+                    if !flags.is_empty() {
+                        flagged_pages += 1;
+                        for f in flags {
+                            *by_rule.entry(f.rule).or_default() += 1;
+                            if samples.len() < 12 {
+                                samples.push(format!("  [{}] {}:{} -> {}", f.rule, f.site, f.page, f.detail));
+                            }
+                        }
+                    }
+                }
+            }
+            let pct = if real_pages == 0 { 0.0 } else { (flagged_pages as f64 / real_pages as f64) * 100.0 };
+            println!("AIRLOCK CALIBRATED BAR AUDIT (`made_up = false` only)");
+            println!("  Real sites audited: {real_sites}");
+            println!("  Real pages audited: {real_pages}");
+            println!("  Pages flagged:      {flagged_pages} ({pct:.2}%)");
+            for (r, c) in &by_rule {
+                println!("    {r:22}: {c}");
+            }
+            if !samples.is_empty() {
+                println!("  Samples:");
+                for s in samples { println!("{s}"); }
+            }
+            ExitCode::SUCCESS
+        }
+
+        "dev" => {
+            if args.len() < 3 {
+                usage();
+                return ExitCode::from(2);
+            }
+            let toml_path = PathBuf::from(&args[2]);
+            let port: u16 = find_flag(&args, 3, "--port").and_then(|s| s.parse().ok()).unwrap_or(4180);
+            let key_path = find_flag(&args, 3, "--key-file")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_key_path);
+            let kp = OperatorKeypair::load_from_file(&key_path)
+                .or_else(|_| OperatorKeypair::generate("sidecar-ephemeral"))
+                .expect("generate sidecar keypair");
+            let toml_src = match fs::read_to_string(&toml_path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
+            };
+            let manifest = match TrustManifest::from_toml(&toml_src) {
+                Ok(m) => m,
+                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
+            };
+            let file_name = toml_path.file_name().and_then(|s| s.to_str()).unwrap_or("trust.toml").to_string();
+            match airlock_sidecar::serve(file_name, toml_src, manifest, kp, port) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+            }
+        }
+
+        _ => {
+            usage();
+            ExitCode::from(2)
+        }
     }
 }

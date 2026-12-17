@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/airlock-core",
-    "crates/airlock-build",
+    "crates/airlock-gate",
+    "crates/airlock-fence",
+    "crates/airlock-sidecar",
     "crates/airlock-cli",
 ]
-exclude = [
-    "examples/omono",
-    "examples/dotwork",
-    "examples/rootsignal",
-    "examples/embedded-crate",
-]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"

@@ -1,8 +1,0 @@
-[package]
-name = "airlock-build"
-version = "0.1.0"
-edition = "2021"
-description = "One-line build.rs integration for Airlock security & boundary compilation inside any Rust crate."
-
-[dependencies]
-airlock-core = { path = "../airlock-core" }

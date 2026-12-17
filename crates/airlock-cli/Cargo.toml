@@ -1,12 +1,16 @@
 [package]
 name = "airlock-cli"
-version = "0.1.0"
-edition = "2021"
-description = "Native pure-Rust Airlock CLI & zero-dependency MCP server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The `airlock` CLI: check, sign, test-walls, audit, and dev."
 
 [[bin]]
 name = "airlock"
 path = "src/main.rs"
 
 [dependencies]
-airlock-core = { path = "../airlock-core" }
+airlock-gate = { path = "../airlock-gate" }
+airlock-fence = { path = "../airlock-fence" }
+airlock-sidecar = { path = "../airlock-sidecar" }
+serde_json = "1"
