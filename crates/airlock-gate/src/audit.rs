@@ -90,14 +90,104 @@ impl AuditLedger {
         }
         let mut seq = 0u64;
         let mut last_hash = GENESIS_HASH.to_string();
+        let mut total_micro_usd = 0u64;
+        let mut blocked_count = 0u64;
         if path.exists() {
-            let existing = fs::read_to_string(&path)
+            let raw = fs::read(&path)
                 .map_err(|e| format!("failed to read existing audit log `{}`: {e}", path.display()))?;
-            for line in existing.lines().filter(|l| !l.trim().is_empty()) {
-                let entry: AuditEntry = serde_json::from_str(line)
-                    .map_err(|e| format!("corrupt existing audit entry: {e}"))?;
-                seq = entry.seq;
-                last_hash = entry.entry_hash;
+            let mut valid_prefix_bytes = 0usize;
+            let mut needs_truncate = false;
+            let mut needs_trailing_newline = false;
+            let mut pos = 0usize;
+            let mut line_no = 0usize;
+            while pos < raw.len() {
+                line_no += 1;
+                let (chunk, has_newline, next_pos) = match raw[pos..].iter().position(|&b| b == b'\n') {
+                    Some(rel) => (&raw[pos..pos + rel], true, pos + rel + 1),
+                    None => (&raw[pos..], false, raw.len()),
+                };
+                let is_last_unterminated = !has_newline;
+                if chunk.iter().all(|b| b.is_ascii_whitespace()) {
+                    if has_newline {
+                        valid_prefix_bytes = next_pos;
+                    }
+                    pos = next_pos;
+                    continue;
+                }
+                let parsed: Result<AuditEntry, String> = std::str::from_utf8(chunk)
+                    .map_err(|e| format!("invalid UTF-8: {e}"))
+                    .and_then(|s| serde_json::from_str::<AuditEntry>(s.trim()).map_err(|e| e.to_string()));
+                match parsed {
+                    Ok(entry) => {
+                        let expected_seq = seq + 1;
+                        let recomputed = AuditEntry::compute_hash(
+                            &entry.prev_hash,
+                            entry.seq,
+                            entry.ts_unix_ms,
+                            &entry.workflow,
+                            &entry.event,
+                            &entry.method,
+                            &entry.host,
+                            &entry.path,
+                            &entry.status,
+                            entry.est_micro_usd,
+                            entry.secret_handle.as_deref(),
+                            &entry.detail,
+                        );
+                        if entry.seq != expected_seq
+                            || entry.prev_hash != last_hash
+                            || recomputed != entry.entry_hash
+                        {
+                            return Err(format!(
+                                "tampered/corrupt existing audit chain at line {line_no}: expected seq {expected_seq} / prev `{last_hash}`"
+                            ));
+                        }
+                        seq = entry.seq;
+                        last_hash = entry.entry_hash;
+                        total_micro_usd = total_micro_usd.saturating_add(entry.est_micro_usd);
+                        if entry.event.starts_with("blocked_")
+                            || entry.status == "BLOCKED"
+                            || entry.status == "DENIED"
+                        {
+                            blocked_count += 1;
+                        }
+                        valid_prefix_bytes = next_pos;
+                        if is_last_unterminated {
+                            // Complete valid JSON entry lost only its trailing '\n'; repair delimiter
+                            // before any subsequent append so two JSON objects can never concatenate.
+                            needs_trailing_newline = true;
+                        }
+                    }
+                    Err(_) if is_last_unterminated => {
+                        // Torn final partial JSON or partial UTF-8 sequence left by mid-write SIGKILL:
+                        // truncate back to the last complete newline boundary and fsync.
+                        needs_truncate = true;
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(format!("corrupt existing audit entry at line {line_no}: {e}"));
+                    }
+                }
+                pos = next_pos;
+            }
+            if needs_truncate {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| format!("failed to open audit log for torn-line recovery: {e}"))?;
+                f.set_len(valid_prefix_bytes as u64)
+                    .map_err(|e| format!("failed to truncate torn audit line: {e}"))?;
+                f.sync_all()
+                    .map_err(|e| format!("failed to fsync recovered audit log: {e}"))?;
+            } else if needs_trailing_newline {
+                let mut f = OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| format!("failed to open audit log for newline repair: {e}"))?;
+                f.write_all(b"\n")
+                    .map_err(|e| format!("failed to repair missing trailing newline: {e}"))?;
+                f.sync_all()
+                    .map_err(|e| format!("failed to fsync repaired audit log: {e}"))?;
             }
         }
         Ok(Self {
@@ -106,8 +196,8 @@ impl AuditLedger {
             inner: Mutex::new(LedgerInner {
                 seq,
                 last_hash,
-                total_micro_usd: 0,
-                blocked_count: 0,
+                total_micro_usd,
+                blocked_count,
             }),
         })
     }
@@ -164,14 +254,17 @@ impl AuditLedger {
             prev_hash,
             entry_hash: entry_hash.clone(),
         };
-        let line = serde_json::to_string(&entry).map_err(|e| format!("serialize audit entry: {e}"))?;
+        let mut line = serde_json::to_string(&entry).map_err(|e| format!("serialize audit entry: {e}"))?;
+        line.push('\n');
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("failed to open audit log `{}`: {e}", self.path.display()))?;
-        writeln!(file, "{line}")
+        file.write_all(line.as_bytes())
             .map_err(|e| format!("failed to append audit log `{}`: {e}", self.path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to fsync audit log `{}`: {e}", self.path.display()))?;
 
         guard.seq = next_seq;
         guard.last_hash = entry_hash;

@@ -284,10 +284,12 @@ impl OperatorKeypair {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 pub const APPROVAL_DOMAIN_SEP: &str = "airlock-approval-ed25519-v1";
+pub const APPROVAL_BOUND_DOMAIN_SEP: &str = "airlock-approval-ed25519-v2";
 pub const LOCKFILE_DOMAIN_SEP: &str = "airlock-lockfile-ed25519-v1";
 
-/// Cryptographic human approval bound to an exact canonical payload SHA-256 + nonce.
-/// Prevents bait-and-switch attacks where an AI swaps the payload after human approval.
+/// Cryptographic human approval bound to an exact canonical payload SHA-256 + nonce,
+/// and (in v2) optionally to `(tenant_id, policy_digest, expires_at_unix_ms)`.
+/// Prevents bait-and-switch, cross-tenant replay, stale policy replay, and expired approvals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedApproval {
     pub approver: String,
@@ -296,6 +298,12 @@ pub struct SignedApproval {
     pub capability: String,
     pub payload_sha256: String,
     pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
     pub signature: String,
 }
 
@@ -308,6 +316,41 @@ impl SignedApproval {
         nonce: &str,
     ) -> Vec<u8> {
         format!("{approver}|{item_id}|{capability}|{payload_sha256}|{nonce}").into_bytes()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_bound_signing_bytes(
+        approver: &str,
+        tenant_id: &str,
+        item_id: &str,
+        capability: &str,
+        payload_sha256: &str,
+        policy_digest: &str,
+        expires_at_unix_ms: u64,
+        nonce: &str,
+    ) -> Vec<u8> {
+        // Length-prefixed canonical framing: injective across arbitrary strings (zero delimiter injection).
+        let exp = expires_at_unix_ms.to_string();
+        let fields = [
+            approver,
+            tenant_id,
+            item_id,
+            capability,
+            payload_sha256,
+            policy_digest,
+            exp.as_str(),
+            nonce,
+        ];
+        let mut out = Vec::with_capacity(256);
+        for f in fields {
+            use std::fmt::Write as _;
+            let mut prefix = String::new();
+            let _ = write!(&mut prefix, "{}:", f.len());
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(f.as_bytes());
+            out.push(b';');
+        }
+        out
     }
 
     pub fn sign(
@@ -332,14 +375,60 @@ impl SignedApproval {
             capability,
             payload_sha256,
             nonce,
+            tenant_id: None,
+            policy_digest: None,
+            expires_at_unix_ms: None,
             signature,
         }
     }
 
-    /// Verifies that:
-    /// 1. The approval matches the exact `capability` and `payload_sha256` being executed,
-    /// 2. The signing `pubkey` is in `trusted_pubkeys` (never trusting arbitrary self-generated keys!),
-    /// 3. The Ed25519 signature over `(approver, item_id, capability, payload_sha256, nonce)` is valid.
+    /// Signs a v2 approval cryptographically bound to `(tenant_id, policy_digest, expires_at_unix_ms)`
+    /// in addition to `(approver, item_id, capability, payload_sha256, nonce)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_bound(
+        keypair: &OperatorKeypair,
+        approver_override: Option<&str>,
+        tenant_id: impl Into<String>,
+        item_id: impl Into<String>,
+        capability: impl Into<String>,
+        payload_sha256: impl Into<String>,
+        policy_digest: impl Into<String>,
+        expires_at_unix_ms: u64,
+        nonce: impl Into<String>,
+    ) -> Self {
+        let approver = approver_override.unwrap_or(keypair.signer_id()).to_string();
+        let tenant_id = tenant_id.into();
+        let item_id = item_id.into();
+        let capability = capability.into();
+        let payload_sha256 = payload_sha256.into();
+        let policy_digest = policy_digest.into();
+        let nonce = nonce.into();
+        let msg = Self::canonical_bound_signing_bytes(
+            &approver,
+            &tenant_id,
+            &item_id,
+            &capability,
+            &payload_sha256,
+            &policy_digest,
+            expires_at_unix_ms,
+            &nonce,
+        );
+        let signature = keypair.sign(APPROVAL_BOUND_DOMAIN_SEP, &msg);
+        Self {
+            approver,
+            pubkey: keypair.pubkey().to_encoded(),
+            item_id,
+            capability,
+            payload_sha256,
+            nonce,
+            tenant_id: Some(tenant_id),
+            policy_digest: Some(policy_digest),
+            expires_at_unix_ms: Some(expires_at_unix_ms),
+            signature,
+        }
+    }
+
+    /// Verifies v1 (or v2 when bound fields are present) approval signature and payload match.
     pub fn verify(
         &self,
         expected_capability: &str,
@@ -368,13 +457,76 @@ impl SignedApproval {
                 self.pubkey
             ));
         }
-        let msg = Self::canonical_signing_bytes(
-            &self.approver,
-            &self.item_id,
-            &self.capability,
-            &self.payload_sha256,
-            &self.nonce,
-        );
-        pk.verify(APPROVAL_DOMAIN_SEP, &msg, &self.signature)
+        match (&self.tenant_id, &self.policy_digest, self.expires_at_unix_ms) {
+            (Some(tenant), Some(policy), Some(exp)) => {
+                let msg = Self::canonical_bound_signing_bytes(
+                    &self.approver,
+                    tenant,
+                    &self.item_id,
+                    &self.capability,
+                    &self.payload_sha256,
+                    policy,
+                    exp,
+                    &self.nonce,
+                );
+                pk.verify(APPROVAL_BOUND_DOMAIN_SEP, &msg, &self.signature)
+            }
+            (None, None, None) => {
+                let msg = Self::canonical_signing_bytes(
+                    &self.approver,
+                    &self.item_id,
+                    &self.capability,
+                    &self.payload_sha256,
+                    &self.nonce,
+                );
+                pk.verify(APPROVAL_DOMAIN_SEP, &msg, &self.signature)
+            }
+            _ => Err("malformed approval: partial v2 binding fields".into()),
+        }
+    }
+
+    /// Strict v2 verification: requires tenant_id, policy_digest, item_id, and unexpired timestamp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_bound(
+        &self,
+        expected_tenant: &str,
+        expected_item_id: &str,
+        expected_capability: &str,
+        expected_payload_sha256: &str,
+        expected_policy_digest: &str,
+        now_unix_ms: u64,
+        trusted_pubkeys: &[OperatorPubkey],
+    ) -> Result<(), String> {
+        let Some(tenant) = self.tenant_id.as_deref() else {
+            return Err("strict v2 execution requires tenant-bound approval (`tenant_id` missing)".into());
+        };
+        let Some(policy) = self.policy_digest.as_deref() else {
+            return Err("strict v2 execution requires policy-bound approval (`policy_digest` missing)".into());
+        };
+        let Some(expires_at) = self.expires_at_unix_ms else {
+            return Err("strict v2 execution requires expiring approval (`expires_at_unix_ms` missing)".into());
+        };
+        if tenant != expected_tenant {
+            return Err(format!(
+                "TENANT APPROVAL MISMATCH: approval bound to `{tenant}`, request tenant is `{expected_tenant}`"
+            ));
+        }
+        if self.item_id != expected_item_id {
+            return Err(format!(
+                "OPERATION ID MISMATCH: approval bound to `{}`, attempted `{expected_item_id}`",
+                self.item_id
+            ));
+        }
+        if !constant_time_eq(policy.as_bytes(), expected_policy_digest.as_bytes()) {
+            return Err(format!(
+                "STALE POLICY APPROVAL BLOCKED: approval bound to `{policy}`, active policy is `{expected_policy_digest}`"
+            ));
+        }
+        if now_unix_ms > expires_at {
+            return Err(format!(
+                "EXPIRED APPROVAL BLOCKED: expired at {expires_at} ms (now={now_unix_ms} ms)"
+            ));
+        }
+        self.verify(expected_capability, expected_payload_sha256, trusted_pubkeys)
     }
 }

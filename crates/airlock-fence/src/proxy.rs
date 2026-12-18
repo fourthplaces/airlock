@@ -20,7 +20,10 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use airlock_gate::{constant_time_eq, random_hex_token, Secret, TrustManifest};
+use airlock_gate::{
+    constant_time_eq, extract_llm_usage_micro_usd, random_hex_token, stable_spend_ledger_path,
+    ProxySpendLedger, Secret, TrustManifest,
+};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
@@ -180,7 +183,9 @@ struct ProxyState {
     expected_basic_b64: Secret<String>,
     /// Separate host-only control token (NEVER passed to child env!) required for `/__airlock_control/*`.
     control_token: Secret<String>,
-    spent_micro_usd: AtomicU64,
+    /// Crash-safe, flock-locked durable spend ledger surviving restarts and concurrent calls.
+    spend_ledger: ProxySpendLedger,
+    next_call_seq: AtomicU64,
     shutdown: AtomicBool,
 }
 
@@ -238,6 +243,12 @@ impl EgressProxyHandle {
             .set_nonblocking(true)
             .map_err(|e| format!("failed to set proxy nonblocking: {e}"))?;
 
+        let spend_ledger_path = stable_spend_ledger_path(ledger.path(), &manifest.workflow);
+        let spend_ledger = ProxySpendLedger::open(spend_ledger_path, manifest.max_budget_micro_usd);
+        if let Err(err) = spend_ledger.drain_pending_audit(&ledger) {
+            eprintln!("airlock proxy: warning: failed to drain pending proxy audit outbox: {err}");
+        }
+
         let state = Arc::new(ProxyState {
             manifest,
             allow_domains,
@@ -253,7 +264,8 @@ impl EgressProxyHandle {
             session_token: Secret::new(session_token_raw.clone()),
             expected_basic_b64: Secret::new(expected_basic),
             control_token: Secret::new(control_token_raw.clone()),
-            spent_micro_usd: AtomicU64::new(0),
+            spend_ledger,
+            next_call_seq: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
         });
 
@@ -1093,32 +1105,45 @@ fn handle_blind_route(
         return;
     };
 
-    // Budget cap enforcement on the wire
-    let ceiling = state.manifest.max_budget_micro_usd;
-    if ceiling > 0 && route.est_call_micro_usd > 0 {
-        let prev = state.spent_micro_usd.fetch_add(route.est_call_micro_usd, Ordering::SeqCst);
-        if prev.saturating_add(route.est_call_micro_usd) > ceiling {
-            state.spent_micro_usd.fetch_sub(route.est_call_micro_usd, Ordering::SeqCst);
-            let _ = state.ledger.record(
-                "budget_denied",
-                method,
-                &route.target_host,
-                &upstream_path,
-                "DENIED",
-                route.est_call_micro_usd,
-                Some(&route.name),
-                &format!("would exceed max_budget_micro_usd={ceiling}"),
-            );
-            send_http_err(&mut client, "402 Payment Required", "AIRLOCK BUDGET CEILING EXCEEDED");
-            return;
-        }
+    // Durable pre-dispatch budget reservation on disk (flock + fsync; survives restarts & SIGKILL)
+    let call_seq = state.next_call_seq.fetch_add(1, Ordering::Relaxed);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let call_id = format!("proxy-{}-{now_ms}-{call_seq}", std::process::id());
+    let reserved = route.est_call_micro_usd;
+    if let Err(reason) = state.spend_ledger.reserve(&call_id, &route.name, reserved) {
+        let _ = state.ledger.record(
+            "budget_denied",
+            method,
+            &route.target_host,
+            &upstream_path,
+            "DENIED",
+            0, // Denied call spent $0; requested reserve stays in detail so receipts never inflate metered spend!
+            Some(&route.name),
+            &format!("requested_reserve_micro_usd={reserved} {reason}"),
+        );
+        send_http_err(&mut client, "402 Payment Required", "AIRLOCK BUDGET CEILING EXCEEDED");
+        return;
     }
+    let _ = state.ledger.record(
+        "llm_reserved",
+        method,
+        &route.target_host,
+        &upstream_path,
+        "RESERVED",
+        0, // Reservation records 0 in metered aggregate so receipt never double-counts settlement!
+        Some(&route.name),
+        &format!("call_id={call_id} reserved_micro_usd={reserved} durable pre-dispatch reserve"),
+    );
 
     // Verify target host is allowlisted AND resolve/pin public IP
     let (host, pinned_addrs) =
         match resolve_and_pin_host(&route.target_host, route.target_port, &state.allow_domains) {
             Ok(v) => v,
             Err(reason) => {
+                let _ = state.spend_ledger.abort_before_send(&call_id);
                 let _ = state.ledger.record(
                     "blocked_domain",
                     method,
@@ -1139,14 +1164,17 @@ fn handle_blind_route(
         .iter()
         .find_map(|addr| TcpStream::connect_timeout(addr, Duration::from_secs(10)).ok());
     let Some(tcp) = tcp_opt else {
+        let _ = state.spend_ledger.abort_before_send(&call_id);
         send_http_err(&mut client, "502 Bad Gateway", "upstream TLS TCP connect failed");
         return;
     };
     let Ok(server_name) = ServerName::try_from(host.clone()) else {
+        let _ = state.spend_ledger.abort_before_send(&call_id);
         send_http_err(&mut client, "400 Bad Request", "invalid TLS server name");
         return;
     };
     let Ok(conn) = ClientConnection::new(Arc::clone(&state.tls_config), server_name) else {
+        let _ = state.spend_ledger.abort_before_send(&call_id);
         send_http_err(&mut client, "502 Bad Gateway", "TLS handshake init failed");
         return;
     };
@@ -1172,6 +1200,7 @@ fn handle_blind_route(
                     | "x-api-key"
                     | "x-goog-api-key"
                     | "x-airlock-session"
+                    | "accept-encoding"
                     | "content-length"
             ) {
                 continue;
@@ -1179,6 +1208,9 @@ fn handle_blind_route(
             outbound.push_str(&format!("{kt}: {vt}\r\n"));
         }
     }
+    // Force uncompressed identity responses on blind routes so secret scrubbing & usage metering
+    // always inspect plaintext bytes instead of compressed gzip/br streams.
+    outbound.push_str("Accept-Encoding: identity\r\n");
     outbound.push_str(&format!(
         "{}: {}{}\r\n",
         route.header_name,
@@ -1194,16 +1226,34 @@ fn handle_blind_route(
         || (!body.is_empty() && tls.write_all(body).is_err())
         || tls.flush().is_err()
     {
+        // Bytes may have reached upstream: keep conservative reserve locked as outcome_unknown
+        // via transactional proxy outbox (metered = 0; held reserve recorded in detail)!
+        let _ = state.spend_ledger.mark_outcome_unknown_with_audit(
+            &call_id,
+            &state.ledger,
+            method,
+            &host,
+            &upstream_path,
+            Some(&route.name),
+            format!("call_id={call_id} held_reserve_micro_usd={reserved} upstream write interrupted; reserve held"),
+        );
         send_http_err(&mut client, "502 Bad Gateway", "failed to forward upstream TLS request");
         return;
     }
 
     // Stream upstream response in bounded chunks (supports SSE streaming & prevents OOM DoS)
-    // while scrubbing any accidental echo of the raw or Base64-encoded secret!
+    // while scrubbing any accidental echo of the raw or Base64-encoded secret, and capture a bounded
+    // prefix for actual LLM token-usage settlement!
+    const MAX_USAGE_CAPTURE_BYTES: usize = 128 * 1024;
     let secret_raw = route.secret.expose_for_wire_injection().as_bytes();
     let secret_b64 = base64_encode(secret_raw);
     let mut status_code = String::new();
     let mut total_forwarded = 0usize;
+    let mut captured_raw = Vec::new();
+    let mut tail_bytes: Vec<u8> = Vec::with_capacity(32);
+    let mut read_errored = false;
+    let mut client_write_errored = false;
+    let mut truncated_max_bytes = false;
     let mut chunk = [0u8; 8192];
     loop {
         match tls.read(&mut chunk) {
@@ -1218,29 +1268,184 @@ fn handle_blind_route(
                 }
                 total_forwarded = total_forwarded.saturating_add(n);
                 if total_forwarded > MAX_UPSTREAM_RESPONSE_BYTES {
+                    truncated_max_bytes = true;
                     break;
                 }
                 let s1 = scrub_bytes(&chunk[..n], secret_raw, b"[REDACTED_BY_AIRLOCK]");
                 let s2 = scrub_bytes(&s1, secret_b64.as_bytes(), b"[REDACTED_BY_AIRLOCK]");
+                if captured_raw.len() < MAX_USAGE_CAPTURE_BYTES {
+                    let take = (MAX_USAGE_CAPTURE_BYTES - captured_raw.len()).min(s2.len());
+                    captured_raw.extend_from_slice(&s2[..take]);
+                }
+                if s2.len() >= 16 {
+                    tail_bytes.clear();
+                    tail_bytes.extend_from_slice(&s2[s2.len() - 16..]);
+                } else {
+                    tail_bytes.extend_from_slice(&s2);
+                    if tail_bytes.len() > 16 {
+                        let drop_n = tail_bytes.len() - 16;
+                        tail_bytes.drain(0..drop_n);
+                    }
+                }
                 if client.write_all(&s2).is_err() {
+                    client_write_errored = true;
                     break;
                 }
                 let _ = client.flush();
             }
-            Err(_) => break,
+            Err(_) => {
+                read_errored = true;
+                break;
+            }
         }
     }
 
-    let _ = state.ledger.record(
-        "llm_call",
+    // Parse HTTP/1.1 framing to verify application-level response completion (headers present,
+    // declared Content-Length satisfied, or Transfer-Encoding: chunked terminating 0-chunk seen).
+    let header_split = captured_raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let (resp_headers_raw, body_slice, header_total_len) = match header_split {
+        Some(pos) => (&captured_raw[..pos], &captured_raw[pos + 4..], Some(pos + 4)),
+        None => (&[][..], &[][..], None),
+    };
+    let resp_headers_lower = String::from_utf8_lossy(resp_headers_raw).to_ascii_lowercase();
+    let is_chunked = resp_headers_lower.contains("transfer-encoding: chunked");
+    let declared_content_length: Option<usize> = resp_headers_lower.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim() == "content-length" {
+            v.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    let mut incomplete_http_reason: Option<&'static str> = None;
+    let decoded_body;
+    let effective_body: &[u8];
+    if header_total_len.is_none() {
+        incomplete_http_reason = Some("upstream closed before complete HTTP response headers");
+        effective_body = &[];
+    } else if is_chunked {
+        let (bytes, complete) = dechunk_http_body_strict(body_slice);
+        decoded_body = bytes;
+        effective_body = decoded_body.as_slice();
+        let fully_captured = total_forwarded <= MAX_USAGE_CAPTURE_BYTES;
+        if fully_captured && !complete {
+            incomplete_http_reason = Some("chunked HTTP response truncated before terminating 0-chunk");
+        } else if !fully_captured && !tail_bytes.ends_with(b"0\r\n\r\n") {
+            incomplete_http_reason = Some("streamed chunked HTTP response ended without terminating 0-chunk");
+        }
+    } else {
+        effective_body = body_slice;
+        if let (Some(expected_len), Some(hdr_len)) = (declared_content_length, header_total_len) {
+            let actual_body_bytes = total_forwarded.saturating_sub(hdr_len);
+            if actual_body_bytes < expected_len {
+                incomplete_http_reason = Some("upstream closed before declared Content-Length body completed");
+            }
+        }
+    }
+
+    // Any interrupted/truncated/incomplete HTTP response stays conservatively locked in `OutcomeUnknown`
+    // via transactional proxy outbox (metered = 0; held reserve stays in detail)!
+    if read_errored || client_write_errored || truncated_max_bytes || incomplete_http_reason.is_some() {
+        let reason = if read_errored {
+            "upstream read interrupted before EOF"
+        } else if client_write_errored {
+            "downstream client disconnected before upstream EOF"
+        } else if truncated_max_bytes {
+            "upstream response exceeded MAX_UPSTREAM_RESPONSE_BYTES"
+        } else {
+            incomplete_http_reason.unwrap_or("incomplete HTTP response")
+        };
+        let _ = state.spend_ledger.mark_outcome_unknown_with_audit(
+            &call_id,
+            &state.ledger,
+            method,
+            &host,
+            &upstream_path,
+            Some(&route.name),
+            format!(
+                "call_id={call_id} {reason}; streamed {total_forwarded}B; held_reserve_micro_usd={reserved}"
+            ),
+        );
+        return;
+    }
+
+    // Reconcile actual token usage from JSON body if present; otherwise settle conservatively at
+    // `reserved` and label honestly as `llm_call_estimated`. Commit spend + audit atomically via outbox!
+    let parsed_actual = extract_llm_usage_micro_usd(&route.name, effective_body);
+    let actual_micro_usd = parsed_actual.unwrap_or(reserved);
+    let status_out = if status_code.is_empty() { "200" } else { &status_code };
+    let settle_detail = format!(
+        "call_id={call_id} blind secret injected; reserved={reserved} settled={actual_micro_usd} mode={}; streamed {total_forwarded}B scrubbed",
+        if parsed_actual.is_some() { "reconciled" } else { "estimated" }
+    );
+    if let Err(err) = state.spend_ledger.settle_with_audit(
+        &call_id,
+        actual_micro_usd,
+        parsed_actual.is_some(),
+        &state.ledger,
         method,
         &host,
         &upstream_path,
-        if status_code.is_empty() { "200" } else { &status_code },
-        route.est_call_micro_usd,
+        status_out,
         Some(&route.name),
-        &format!("blind secret injected on wire; streamed {total_forwarded}B scrubbed"),
-    );
+        settle_detail,
+    ) {
+        let _ = state.ledger.record(
+            "llm_settlement_error",
+            method,
+            &host,
+            &upstream_path,
+            "SETTLEMENT_ERROR",
+            0, // Failed settlement logs 0 in metered aggregate; held reserve recorded in detail!
+            Some(&route.name),
+            &format!(
+                "call_id={call_id} failed to persist settlement ({err}); held_reserve_micro_usd={reserved}"
+            ),
+        );
+    }
+}
+
+/// Strictly decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into `(bytes, complete)`.
+/// Returns `complete = true` ONLY when every chunk has valid hex length + exact trailing `\r\n`
+/// AND the terminating `0\r\n` chunk + final `\r\n` (with optional trailers) was received intact.
+pub fn dechunk_http_body_strict(raw: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return (out, false);
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..pos + rel_crlf]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() {
+            return (out, false);
+        }
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            return (out, false);
+        };
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            // Terminating 0-chunk must be followed immediately by `\r\n` or trailers ending in `\r\n\r\n`.
+            let rem = &raw[pos..];
+            let complete = rem.starts_with(b"\r\n")
+                || rem.windows(4).any(|w| w == b"\r\n\r\n");
+            return (out, complete);
+        }
+        if pos + chunk_len + 2 > raw.len() {
+            return (out, false);
+        }
+        if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return (out, false);
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    (out, false)
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into contiguous bytes for JSON usage parsing.
+pub fn dechunk_http_body(raw: &[u8]) -> Vec<u8> {
+    dechunk_http_body_strict(raw).0
 }
 
 /// Replaces any occurrence of `needle` inside `haystack` with `replacement`.
@@ -1632,5 +1837,112 @@ allow_domains = ["api.anthropic.com"]
 
         proxy.shutdown();
         let _ = fs::remove_file(&audit_path);
+    }
+
+    #[test]
+    fn proxy_spend_persists_across_pid_stamped_restarts_and_audit_does_not_double_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "airlock-proxy-restart-budget-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let toml = r#"
+version = 1
+workflow = "restart-budget-test"
+max_budget_micro_usd = 500000
+operator_pubkeys = ["ed25519:0000000000000000000000000000000000000000000000000000000000000000"]
+
+[fence]
+fail_closed = true
+allow_domains = ["api.anthropic.com"]
+"#;
+        let manifest = TrustManifest::from_toml(toml).unwrap();
+
+        // Instance 1 opens with PID-stamped audit path #1 (`-1111.jsonl`).
+        let audit_path_1 = dir.join("restart-budget-test-1111.jsonl");
+        let ledger_1 = Arc::new(AuditLedger::open("restart-budget-test", audit_path_1.clone()).unwrap());
+        let spend_path_1 = stable_spend_ledger_path(&audit_path_1, "restart-budget-test");
+        let spend_1 = ProxySpendLedger::open(spend_path_1.clone(), 500_000);
+        spend_1.reserve("call-1", "anthropic", 300_000).unwrap();
+        ledger_1
+            .record("llm_reserved", "POST", "api.anthropic.com", "/v1/messages", "RESERVED", 0, Some("anthropic"), "reserve=300000")
+            .unwrap();
+        // Settle through the transactional proxy outbox (writes spend + pending audit atomically and drains).
+        spend_1
+            .settle_with_audit(
+                "call-1",
+                300_000,
+                true,
+                &ledger_1,
+                "POST",
+                "api.anthropic.com",
+                "/v1/messages",
+                "200",
+                Some("anthropic"),
+                "call_id=call-1 settled".into(),
+            )
+            .unwrap();
+        assert_eq!(ledger_1.summary().2, 300_000, "audit metered total must not double-count reservation + settlement");
+        // Reopening audit ledger preserves metered totals and chain integrity.
+        let reopened_ledger_1 = AuditLedger::open("restart-budget-test", audit_path_1.clone()).unwrap();
+        assert_eq!(reopened_ledger_1.summary().2, 300_000);
+
+        // Instance 2 restarts with a DIFFERENT PID-stamped audit path (`-9999.jsonl`).
+        let audit_path_2 = dir.join("restart-budget-test-9999.jsonl");
+        let ledger_2 = Arc::new(AuditLedger::open("restart-budget-test", audit_path_2.clone()).unwrap());
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "anthropic".to_string(),
+            SecretRoute {
+                name: "anthropic".to_string(),
+                target_host: "api.anthropic.com".to_string(),
+                target_port: 443,
+                header_name: "x-api-key".to_string(),
+                header_prefix: String::new(),
+                secret: Secret::new("sk-ant-test-secret".to_string()),
+                est_call_micro_usd: 300_000,
+            },
+        );
+        let proxy_2 = EgressProxyHandle::start_with_mode(
+            manifest,
+            routes,
+            ledger_2.clone(),
+            DomainHoldMode::DenyImmediate,
+        )
+        .unwrap();
+
+        // A second $0.30 call through proxy #2 MUST be rejected with 402 before any network I/O
+        // because proxy #2 shares the same PID-free `<workflow>.spend.json` file!
+        let mut s = TcpStream::connect(proxy_2.addr()).unwrap();
+        let req = format!(
+            "POST /__airlock/anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: airlock-session:{}\r\nContent-Length: 2\r\n\r\n{{}}",
+            proxy_2.session_token_raw
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 402"),
+            "expected 402 Payment Required across PID-stamped restart, got: {resp}"
+        );
+        assert!(
+            resp.contains("AIRLOCK BUDGET CEILING EXCEEDED"),
+            "expected budget ceiling exceeded message, got: {resp}"
+        );
+        // Denied 402 request MUST record blocked_count=1 and metered_micro_usd=0 (NEVER inflate metered spend!)
+        assert_eq!(ledger_2.summary().1, 1, "expected blocked_count=1 for 402 denial");
+        assert_eq!(
+            ledger_2.summary().2,
+            0,
+            "denied 402 request must contribute 0 micro-USD to metered audit summary"
+        );
+
+        proxy_2.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -10,13 +10,28 @@
 //! 5. Calibrated `bar` module (span-aware quote-exempt checks + positive prompt fragments)
 
 pub mod audit;
+pub mod auth;
 pub mod crypto;
+pub mod ledger;
 pub mod ssrf;
+pub mod store;
 
 pub use audit::{verify_audit_chain, AuditEntry, AuditLedger, AuditSummary};
+pub use auth::{
+    TenantAuthenticator, TenantSessionToken, VerifiedTenant, TENANT_SESSION_DOMAIN_SEP,
+};
 pub use crypto::{
     constant_time_eq, random_hex_token, OperatorKeypair, OperatorPubkey, Secret, SignedApproval,
-    APPROVAL_DOMAIN_SEP, LOCKFILE_DOMAIN_SEP,
+    APPROVAL_BOUND_DOMAIN_SEP, APPROVAL_DOMAIN_SEP, LOCKFILE_DOMAIN_SEP,
+};
+pub use ledger::{
+    extract_llm_usage_micro_usd, stable_spend_ledger_path, utc_day_bucket_now, DispatchBlock,
+    DispatchPermit, DurableExecutionRequest, DurableGate, ExecutionState, OperationRecord,
+    ProviderContract, ProviderLookup, ProxySpendLedger, RoutePricing, DEFAULT_DISPATCH_LEASE_MS,
+    LEDGER_SCHEMA_VERSION,
+};
+pub use store::{
+    StoreBroker, StoreError, StorePolicy, StoredRow, TablePolicy, STORE_POLICY_SCHEMA_VERSION,
 };
 
 use serde::{Deserialize, Serialize};

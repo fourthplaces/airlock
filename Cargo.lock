@@ -30,6 +30,7 @@ version = "0.3.2"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
+ "libc",
  "serde",
  "serde_json",
  "toml",
