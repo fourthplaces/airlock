@@ -73,7 +73,21 @@ Airlock flips the trust model inside out. Instead of embedding guardrails *insid
    - Mutating sidecar endpoints require a CSPRNG `Authorization: Bearer` token + loopback `Origin` check (unauthenticated requests get `401 Unauthorized`).
    - Every human approval is an Ed25519 signature over `(approver, item_id, capability, payload_sha256, nonce)` with replay-nonce protection. Editing a held draft clears prior signatures and rotates the nonce — making bait-and-switch impossible.
 5. **Live Kernel & Proxy Proof (`airlock test-walls` / `AirlockHost::test_walls()`):**
-   - Never trust sandbox config on faith. In ~200ms, `airlock test-walls` executes **14 real live canary probes** inside macOS `sandbox-exec` + the live egress proxy + audit ledger (`control.rw_ok`, `.env` + `.ENV` case-insensitive APFS, `$HOME/.ssh`, `$HOME/Documents`, `/Volumes`, `$HOME/.config/airlock`, `pbpaste`, raw `1.1.1.1`, `proxy.block(evil+ssrf)`, `proxy.auth_required`, `net.dns_exfil`, `audit.hash_chain`, `fs.persist(hooks+agents)`, and `fs.nuclear(rm_outside_rw)`).
+   - Never trust sandbox config on faith. In ~200ms, `airlock test-walls` executes **15 real live canary probes** inside macOS `sandbox-exec` + the live egress proxy + audit ledger (`control.rw_ok`, `.env` + `.ENV` case-insensitive APFS, `$HOME/.ssh`, `$HOME/Documents`, `/Volumes`, `$HOME/.config/airlock`, `pbpaste`, raw `1.1.1.1`, `proxy.block(evil+ssrf)`, `proxy.auth_required`, `net.dns_exfil`, `audit.hash_chain`, `fs.persist(hooks+agents)`, and `fs.nuclear(rm_outside_rw)`).
+
+---
+
+## What Airlock Is — and Is Not
+
+| Airlock **IS** | Airlock **IS NOT** |
+| :--- | :--- |
+| An **unbypassable outer OS & proxy enforcement hull** (`sandbox-exec`/`bwrap`, blind `Secret<T>` injection, DNS-pinning SSRF guard, hard micro-USD spend caps, Ed25519 payload-bound human approvals, hash-chained audit ledger) | A business-logic verifier or statechart runtime (legal transitions, timers, and invariants live in [Tinkertank](../tinkertank)) |
+| A **fail-closed `trust.toml` + Ed25519 `trust.lock` authority ratchet** that stops AI agents from silently widening runtime permissions or loosening CI walls | An architecture schematic or UI ↔ state wiring compiler (module layers, organ deps, taint graphs, and `trust.toml` generation live in [Air Rail](../airail)) |
+| Safe to wrap **any** process — Rust, Node, Python, coding agents, MCP servers, or disposable micro-apps — with zero custom DSL required | A guarantee that every *permitted* action is semantically intended (Airlock bounds blast radius; correctness still comes from tests, `.machine`, and human sign-off on irreversible actions) |
+
+### Pairing with the Four-Pillar Stack
+
+Airlock works completely standalone with hand-written `trust.toml` files, **or** compiles directly from [Air Rail](../airail) (`rail build app.rail --out ./policy` emits a fail-closed `trust.toml` with spend-rate normalization, Lethal Trifecta proofs, and `fs_workspace` `[fence]` bounds) alongside [Paperclip / Dotwork](../dotwork) and [Tinkertank](../tinkertank).
 
 ---
 
@@ -165,7 +179,7 @@ deny_desktop = ["clipboard", "screen_capture", "accessibility"]
 # Sign trust.lock (sealing trust.toml + all protected_files)
 airlock sign trust.toml --root .
 
-# Prove all 10 live macOS kernel + egress proxy + audit hash-chain walls (~110ms)
+# Prove all 15 live macOS kernel + egress proxy + audit hash-chain walls (~200ms)
 airlock test-walls trust.toml
 
 # Run any app/agent with raw API keys stripped and blind-injected on the wire
@@ -260,7 +274,7 @@ assert!(matches!(gate.execute(&signed_req, 42), GateOutcome::Executed { .. }));
 | `airlock sign <trust.toml> [--lock f] [--root d] [--key-file k]` | Signs Ed25519 `trust.lock` (sealing manifest + all `protected_files` SHA-256 hashes) | `0` signed |
 | `airlock check <trust.toml> [--lock f] [--root d] [--pubkey k]` | Fail-closed Ed25519 lock verification, plain-English Trust Diff & `protected_files` check | `0` ok/narrowed · `3` widened/modified · `4` unsigned/tampered |
 | `airlock run --trust <f> \| --ambient [--audit-log f] -- <cmd>` | Launches `<cmd>` inside Outer Fortress (Seatbelt/bwrap + DNS-pinning Egress/LLM Proxy + blind keys + Audit Ledger) | child exit code |
-| `airlock test-walls <trust.toml>` | Runs **10 live macOS kernel + egress proxy + audit hash-chain probes** | `0` all 10 verified · `1` breach |
+| `airlock test-walls <trust.toml>` | Runs **15 live macOS kernel + egress proxy + audit hash-chain probes** | `0` all 15 verified · `1` breach |
 | `airlock verify-audit <audit.jsonl>` | Cryptographically verifies hash chain of an AI/egress audit log | `0` intact · `4` tampered |
 | `airlock dev <trust.toml> [--port 4180]` | Launches authenticated Ed25519 Approvals Sidecar UI (`401` on unauthenticated mutations) | runs HTTP server |
 | `airlock audit <dir>` | Runs calibrated `airlock_gate::bar` checks over `*.pages.json` broadsheets | `0` audit printed |
@@ -272,7 +286,7 @@ assert!(matches!(gate.execute(&signed_req, 42), GateOutcome::Executed { .. }));
 | Crate | Purpose |
 | --- | --- |
 | [`crates/airlock-gate`](crates/airlock-gate) | Ed25519 signing (`OperatorKeypair` / `OperatorPubkey`), `Secret<T>`, `Private<T>` / `Public<T>` / `declassify()`, `TrustManifest` + Lethal Trifecta + `narrow()`, `trust.lock` ratchet + `protected_files`, payload-bound `SignedApproval` + `Gate` + `Meter` + `QueueStore`, calibrated `bar` |
-| [`crates/airlock-fence`](crates/airlock-fence) | Outer Fortress OS kernel fence (`sandbox-exec` Seatbelt / Linux `bwrap`), DNS-pinning SSRF firewall (`ssrf.rs`), per-session Egress & Blind-Key LLM Proxy (`proxy.rs`), hash-chained JSONL Audit Ledger (`audit.rs`), `run_fenced_command`, and 10-probe live canary (`run_live_wall_tests`) |
+| [`crates/airlock-fence`](crates/airlock-fence) | Outer Fortress OS kernel fence (`sandbox-exec` Seatbelt / Linux `bwrap`), DNS-pinning SSRF firewall (`ssrf.rs`), per-session Egress & Blind-Key LLM Proxy (`proxy.rs`), hash-chained JSONL Audit Ledger (`audit.rs`), `run_fenced_command`, and 15-probe live canary (`run_live_wall_tests`) |
 | [`crates/airlock-sidecar`](crates/airlock-sidecar) | Authenticated 2-pane Human-in-the-Loop Approvals UI (CSPRNG Bearer auth, loopback Origin check, Ed25519 payload-bound approval signing) |
 | [`crates/airlock-cli`](crates/airlock-cli) | `airlock ensure-ready \| keygen \| sign \| check \| run \| test-walls \| verify-audit \| dev \| audit` |
 
@@ -287,7 +301,7 @@ RUSTC_WRAPPER='' cargo test --workspace
 # 2. Build optimized release binary
 RUSTC_WRAPPER='' cargo build --release -p airlock-cli
 
-# 3. Run 10 live macOS kernel + egress proxy + audit chain probes
+# 3. Run 15 live macOS kernel + egress proxy + audit chain probes
 ./target/release/airlock test-walls examples/mothership.trust.toml
 ```
 
