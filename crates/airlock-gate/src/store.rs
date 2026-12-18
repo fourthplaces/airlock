@@ -181,23 +181,49 @@ impl StoreBroker {
 
     fn init_schema(&self) -> Result<(), StoreError> {
         let _guard = StoreLockGuard::acquire(&self.lock_path)?;
-        let mut ddl = String::from("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;\n");
+        let mut create_ddl = String::from("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;\n");
         for tp in self.policy.tables.values() {
             let cas_col = tp.cas_column.as_deref().unwrap_or("rev");
-            ddl.push_str(&format!(
+            create_ddl.push_str(&format!(
                 "CREATE TABLE IF NOT EXISTS {table} (\n\
                    id TEXT PRIMARY KEY,\n\
                    {owner} TEXT NOT NULL,\n\
                    {cas} INTEGER NOT NULL DEFAULT 1,\n\
                    payload TEXT NOT NULL\n\
-                 );\n\
-                 CREATE INDEX IF NOT EXISTS idx_{table}_{owner} ON {table}({owner});\n",
+                 );\n",
                 table = tp.table,
                 owner = tp.owner_column,
                 cas = cas_col,
             ));
         }
-        self.exec_sqlite(&ddl)?;
+        self.exec_sqlite(&create_ddl)?;
+        // Verify every existing physical table actually matches the required StorePolicy columns
+        // (`id`, owner_column, cas_column, `payload`) BEFORE creating indexes or accepting queries.
+        let mut index_ddl = String::new();
+        for tp in self.policy.tables.values() {
+            let cas_col = tp.cas_column.as_deref().unwrap_or("rev");
+            let info_out = self.exec_sqlite(&format!("PRAGMA table_info({});\n", tp.table))?;
+            let cols: std::collections::BTreeSet<String> = info_out
+                .lines()
+                .filter_map(|line| line.split('|').nth(1).map(|s| s.trim().to_string()))
+                .collect();
+            for req_col in ["id", tp.owner_column.as_str(), cas_col, "payload"] {
+                if !cols.contains(req_col) {
+                    return Err(StoreError::InvalidPolicy(format!(
+                        "physical SQLite table `{}` is incompatible with StorePolicy: missing required column `{req_col}` (found: {:?})",
+                        tp.table, cols
+                    )));
+                }
+            }
+            index_ddl.push_str(&format!(
+                "CREATE INDEX IF NOT EXISTS idx_{table}_{owner} ON {table}({owner});\n",
+                table = tp.table,
+                owner = tp.owner_column,
+            ));
+        }
+        if !index_ddl.is_empty() {
+            self.exec_sqlite(&index_ddl)?;
+        }
         Ok(())
     }
 
@@ -499,6 +525,34 @@ mod tests {
             broker.put_new(&alice, "transfers", "tx\0trunc", &serde_json::json!({"ok": true})),
             Err(StoreError::InvalidPolicy(_))
         ));
+
+        // Pre-existing physical SQLite table missing required owner/CAS columns MUST fail closed!
+        let bad_db = dir.join("bad_schema.sqlite");
+        let status = Command::new("sqlite3")
+            .arg(&bad_db)
+            .arg("CREATE TABLE transfers (id TEXT PRIMARY KEY, payload TEXT NOT NULL);")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut bad_tables = BTreeMap::new();
+        bad_tables.insert(
+            "transfers".into(),
+            TablePolicy {
+                table: "transfers".into(),
+                owner_column: "tenant_id".into(),
+                cas_column: Some("rev".into()),
+                allow_delete: false,
+            },
+        );
+        let bad_policy = StorePolicy {
+            schema_version: STORE_POLICY_SCHEMA_VERSION,
+            tables: bad_tables,
+        };
+        let schema_err = StoreBroker::open(bad_policy, bad_db).err().expect("mismatched physical schema must fail closed");
+        assert!(
+            matches!(schema_err, StoreError::InvalidPolicy(ref msg) if msg.contains("missing required column")),
+            "unexpected error: {schema_err:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

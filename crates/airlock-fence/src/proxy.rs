@@ -186,7 +186,30 @@ struct ProxyState {
     /// Crash-safe, flock-locked durable spend ledger surviving restarts and concurrent calls.
     spend_ledger: ProxySpendLedger,
     next_call_seq: AtomicU64,
+    /// Tracks active connection handlers so `shutdown()` drains in-flight settlements cleanly
+    /// before session receipts are computed/printed.
+    in_flight_conns: Arc<(Mutex<usize>, Condvar)>,
     shutdown: AtomicBool,
+}
+
+struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl InFlightGuard {
+    fn enter(counter: &Arc<(Mutex<usize>, Condvar)>) -> Self {
+        let mut g = counter.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut g = (self.0).0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.saturating_sub(1);
+        if *g == 0 {
+            (self.0).1.notify_all();
+        }
+    }
 }
 
 pub struct EgressProxyHandle {
@@ -266,6 +289,7 @@ impl EgressProxyHandle {
             control_token: Secret::new(control_token_raw.clone()),
             spend_ledger,
             next_call_seq: AtomicU64::new(1),
+            in_flight_conns: Arc::new((Mutex::new(0), Condvar::new())),
             shutdown: AtomicBool::new(false),
         });
 
@@ -278,7 +302,11 @@ impl EgressProxyHandle {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(65)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                         let st = Arc::clone(&bg_state);
-                        thread::spawn(move || handle_proxy_conn(stream, st));
+                        let guard = InFlightGuard::enter(&st.in_flight_conns);
+                        thread::spawn(move || {
+                            let _guard = guard;
+                            handle_proxy_conn(stream, st);
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -381,11 +409,28 @@ impl EgressProxyHandle {
         self.state.routes.contains_key(name)
     }
 
+    fn drain_in_flight(&self, timeout: Duration) {
+        let (lock, cvar) = &*self.state.in_flight_conns;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next_guard, res) = cvar.wait_timeout(count, rem).unwrap_or_else(|e| e.into_inner());
+            count = next_guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
     pub fn shutdown(mut self) {
         self.state.shutdown.store(true, Ordering::Relaxed);
         if let Some(h) = self.join_handle.take() {
             let _ = h.join();
         }
+        self.drain_in_flight(Duration::from_secs(5));
     }
 }
 
@@ -395,6 +440,7 @@ impl Drop for EgressProxyHandle {
         if let Some(h) = self.join_handle.take() {
             let _ = h.join();
         }
+        self.drain_in_flight(Duration::from_secs(2));
     }
 }
 
@@ -1250,7 +1296,10 @@ fn handle_blind_route(
     let mut status_code = String::new();
     let mut total_forwarded = 0usize;
     let mut captured_raw = Vec::new();
-    let mut tail_bytes: Vec<u8> = Vec::with_capacity(32);
+    let mut header_total_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut declared_content_length: Option<usize> = None;
+    let mut chunk_validator = ChunkedStreamValidator::new();
     let mut read_errored = false;
     let mut client_write_errored = false;
     let mut truncated_max_bytes = false;
@@ -1266,6 +1315,7 @@ fn handle_blind_route(
                         .unwrap_or("200")
                         .to_string();
                 }
+                let prev_total = total_forwarded;
                 total_forwarded = total_forwarded.saturating_add(n);
                 if total_forwarded > MAX_UPSTREAM_RESPONSE_BYTES {
                     truncated_max_bytes = true;
@@ -1273,19 +1323,45 @@ fn handle_blind_route(
                 }
                 let s1 = scrub_bytes(&chunk[..n], secret_raw, b"[REDACTED_BY_AIRLOCK]");
                 let s2 = scrub_bytes(&s1, secret_b64.as_bytes(), b"[REDACTED_BY_AIRLOCK]");
+                let prev_captured_len = captured_raw.len();
                 if captured_raw.len() < MAX_USAGE_CAPTURE_BYTES {
                     let take = (MAX_USAGE_CAPTURE_BYTES - captured_raw.len()).min(s2.len());
                     captured_raw.extend_from_slice(&s2[..take]);
                 }
-                if s2.len() >= 16 {
-                    tail_bytes.clear();
-                    tail_bytes.extend_from_slice(&s2[s2.len() - 16..]);
-                } else {
-                    tail_bytes.extend_from_slice(&s2);
-                    if tail_bytes.len() > 16 {
-                        let drop_n = tail_bytes.len() - 16;
-                        tail_bytes.drain(0..drop_n);
+                // Parse HTTP response headers as soon as `\r\n\r\n` arrives, then feed ALL body bytes
+                // (regardless of total size, even well above 128 KiB!) into the incremental chunk validator.
+                if header_total_len.is_none()
+                    && let Some(pos) = captured_raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let hdr_end = pos + 4;
+                    header_total_len = Some(hdr_end);
+                    let hdr_str = String::from_utf8_lossy(&captured_raw[..pos]);
+                    for line in hdr_str.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kt = k.trim();
+                            if kt.eq_ignore_ascii_case("transfer-encoding")
+                                && v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                            {
+                                is_chunked = true;
+                            } else if kt.eq_ignore_ascii_case("content-length")
+                                && let Ok(len) = v.trim().parse::<usize>()
+                            {
+                                declared_content_length = Some(len);
+                            }
+                        }
                     }
+                    if is_chunked {
+                        // Feed any body bytes that arrived in this same chunk (or already in captured_raw)
+                        if hdr_end < captured_raw.len() {
+                            chunk_validator.feed(&captured_raw[hdr_end..]);
+                        }
+                        let spillover = prev_captured_len.saturating_add(s2.len()).saturating_sub(captured_raw.len());
+                        if spillover > 0 {
+                            chunk_validator.feed(&s2[s2.len() - spillover..]);
+                        }
+                    }
+                } else if is_chunked && prev_total >= header_total_len.unwrap_or(usize::MAX) {
+                    chunk_validator.feed(&s2);
                 }
                 if client.write_all(&s2).is_err() {
                     client_write_errored = true;
@@ -1300,23 +1376,10 @@ fn handle_blind_route(
         }
     }
 
-    // Parse HTTP/1.1 framing to verify application-level response completion (headers present,
-    // declared Content-Length satisfied, or Transfer-Encoding: chunked terminating 0-chunk seen).
-    let header_split = captured_raw.windows(4).position(|w| w == b"\r\n\r\n");
-    let (resp_headers_raw, body_slice, header_total_len) = match header_split {
-        Some(pos) => (&captured_raw[..pos], &captured_raw[pos + 4..], Some(pos + 4)),
-        None => (&[][..], &[][..], None),
-    };
-    let resp_headers_lower = String::from_utf8_lossy(resp_headers_raw).to_ascii_lowercase();
-    let is_chunked = resp_headers_lower.contains("transfer-encoding: chunked");
-    let declared_content_length: Option<usize> = resp_headers_lower.lines().find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        if k.trim() == "content-length" {
-            v.trim().parse::<usize>().ok()
-        } else {
-            None
-        }
-    });
+    // Verify application-level HTTP/1.1 framing completion uniformly across ALL response sizes.
+    let body_slice = header_total_len
+        .and_then(|hdr_end| captured_raw.get(hdr_end..))
+        .unwrap_or(&[]);
     let mut incomplete_http_reason: Option<&'static str> = None;
     let decoded_body;
     let effective_body: &[u8];
@@ -1324,14 +1387,11 @@ fn handle_blind_route(
         incomplete_http_reason = Some("upstream closed before complete HTTP response headers");
         effective_body = &[];
     } else if is_chunked {
-        let (bytes, complete) = dechunk_http_body_strict(body_slice);
+        let (bytes, _) = dechunk_http_body_strict(body_slice);
         decoded_body = bytes;
         effective_body = decoded_body.as_slice();
-        let fully_captured = total_forwarded <= MAX_USAGE_CAPTURE_BYTES;
-        if fully_captured && !complete {
-            incomplete_http_reason = Some("chunked HTTP response truncated before terminating 0-chunk");
-        } else if !fully_captured && !tail_bytes.ends_with(b"0\r\n\r\n") {
-            incomplete_http_reason = Some("streamed chunked HTTP response ended without terminating 0-chunk");
+        if !chunk_validator.is_complete() {
+            incomplete_http_reason = Some("chunked HTTP response truncated or malformed before terminating 0-chunk");
         }
     } else {
         effective_body = body_slice;
@@ -1402,6 +1462,133 @@ fn handle_blind_route(
                 "call_id={call_id} failed to persist settlement ({err}); held_reserve_micro_usd={reserved}"
             ),
         );
+    }
+}
+
+/// Incremental, constant-memory HTTP/1.1 `Transfer-Encoding: chunked` stream validator.
+/// Enforces identical strict chunk framing from 10 bytes up to `MAX_UPSTREAM_RESPONSE_BYTES` (32 MiB).
+#[derive(Debug, Default)]
+pub struct ChunkedStreamValidator {
+    state: ChunkedState,
+}
+
+#[derive(Debug)]
+enum ChunkedState {
+    SizeLine(Vec<u8>),
+    Payload(usize),
+    ExpectCr,
+    ExpectLf,
+    TrailerLine { len: usize, saw_cr: bool },
+    Complete,
+    Malformed,
+}
+
+impl Default for ChunkedState {
+    fn default() -> Self {
+        Self::SizeLine(Vec::new())
+    }
+}
+
+impl ChunkedStreamValidator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match &mut self.state {
+                ChunkedState::Complete | ChunkedState::Malformed => {
+                    self.state = ChunkedState::Malformed;
+                    return;
+                }
+                ChunkedState::Payload(rem) => {
+                    let take = (*rem).min(bytes.len() - i);
+                    *rem -= take;
+                    i += take;
+                    if *rem == 0 {
+                        self.state = ChunkedState::ExpectCr;
+                    }
+                }
+                ChunkedState::ExpectCr => {
+                    if bytes[i] == b'\r' {
+                        self.state = ChunkedState::ExpectLf;
+                        i += 1;
+                    } else {
+                        self.state = ChunkedState::Malformed;
+                        return;
+                    }
+                }
+                ChunkedState::ExpectLf => {
+                    if bytes[i] == b'\n' {
+                        self.state = ChunkedState::SizeLine(Vec::new());
+                        i += 1;
+                    } else {
+                        self.state = ChunkedState::Malformed;
+                        return;
+                    }
+                }
+                ChunkedState::SizeLine(buf) => {
+                    let b = bytes[i];
+                    i += 1;
+                    if buf.len() > 256 {
+                        self.state = ChunkedState::Malformed;
+                        return;
+                    }
+                    buf.push(b);
+                    if buf.ends_with(b"\r\n") {
+                        let line_bytes = &buf[..buf.len() - 2];
+                        let line_str = String::from_utf8_lossy(line_bytes);
+                        let hex_part = line_str.split(';').next().unwrap_or("").trim();
+                        if hex_part.is_empty() {
+                            self.state = ChunkedState::Malformed;
+                            return;
+                        }
+                        match usize::from_str_radix(hex_part, 16) {
+                            Ok(0) => {
+                                self.state = ChunkedState::TrailerLine { len: 0, saw_cr: false };
+                            }
+                            Ok(len) => {
+                                self.state = ChunkedState::Payload(len);
+                            }
+                            Err(_) => {
+                                self.state = ChunkedState::Malformed;
+                                return;
+                            }
+                        }
+                    }
+                }
+                ChunkedState::TrailerLine { len, saw_cr } => {
+                    let b = bytes[i];
+                    i += 1;
+                    if *saw_cr {
+                        if b == b'\n' {
+                            if *len == 0 {
+                                self.state = ChunkedState::Complete;
+                            } else {
+                                *len = 0;
+                                *saw_cr = false;
+                            }
+                        } else {
+                            self.state = ChunkedState::Malformed;
+                            return;
+                        }
+                    } else if b == b'\r' {
+                        *saw_cr = true;
+                    } else {
+                        *len += 1;
+                        if *len > 8192 {
+                            self.state = ChunkedState::Malformed;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        matches!(self.state, ChunkedState::Complete)
     }
 }
 
@@ -1944,5 +2131,35 @@ allow_domains = ["api.anthropic.com"]
 
         proxy_2.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_chunked_stream_validator_handles_large_streams_and_rejects_truncation() {
+        // 1. Stream >200 KiB across arbitrary 13-byte fragments -> complete!
+        let mut wire = Vec::new();
+        let big_chunk = vec![b'a'; 70_000];
+        for _ in 0..3 {
+            wire.extend_from_slice(format!("{:x}\r\n", big_chunk.len()).as_bytes());
+            wire.extend_from_slice(&big_chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\nX-Trailer: ok\r\n\r\n");
+
+        let mut v = ChunkedStreamValidator::new();
+        for piece in wire.chunks(13) {
+            v.feed(piece);
+        }
+        assert!(v.is_complete(), "valid 210 KiB chunked stream with trailer must be complete");
+
+        // 2. Truncated 1 byte before final `\n` -> incomplete!
+        let mut v_trunc = ChunkedStreamValidator::new();
+        v_trunc.feed(&wire[..wire.len() - 1]);
+        assert!(!v_trunc.is_complete(), "truncated chunked stream must NOT be complete");
+
+        // 3. Garbage trailing byte after 0-chunk -> malformed/incomplete!
+        let mut v_extra = ChunkedStreamValidator::new();
+        v_extra.feed(&wire);
+        v_extra.feed(b"x");
+        assert!(!v_extra.is_complete(), "trailing garbage after 0-chunk must be rejected");
     }
 }

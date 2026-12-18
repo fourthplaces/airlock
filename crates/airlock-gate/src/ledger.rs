@@ -53,8 +53,11 @@ pub enum ExecutionState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRecord {
     pub op_id: String,
+    #[serde(default)]
     pub attempt_id: String,
+    #[serde(default)]
     pub owner_pid: u32,
+    #[serde(default)]
     pub lease_expires_at_unix_ms: u64,
     pub tenant_id: String,
     pub day_bucket: String,
@@ -342,15 +345,24 @@ impl DurableGate {
         if raw.trim().is_empty() {
             return Ok(DurableLedgerSnapshot::default());
         }
-        let snap: DurableLedgerSnapshot = serde_json::from_str(&raw)
+        let mut snap: DurableLedgerSnapshot = serde_json::from_str(&raw)
             .map_err(|e| format!("corrupt durable ledger `{}`: {e}", self.ledger_path.display()))?;
-        if snap.schema_version != LEDGER_SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported durable ledger schema_version {} (expected {LEDGER_SCHEMA_VERSION})",
-                snap.schema_version
-            ));
+        match snap.schema_version {
+            LEDGER_SCHEMA_VERSION => Ok(snap),
+            1 => {
+                // Explicit v1 -> v2 in-place migration preserving all operations, reservations, and consumed nonces.
+                snap.schema_version = LEDGER_SCHEMA_VERSION;
+                for op in snap.operations.values_mut() {
+                    if op.attempt_id.is_empty() {
+                        op.attempt_id = format!("{}-migrated-v1", op.op_id);
+                    }
+                }
+                Ok(snap)
+            }
+            other => Err(format!(
+                "unsupported durable ledger schema_version {other} (expected 1 or {LEDGER_SCHEMA_VERSION})"
+            )),
         }
-        Ok(snap)
     }
 
     fn save_snapshot_atomic(&self, snap: &DurableLedgerSnapshot) -> Result<(), String> {
@@ -1463,6 +1475,7 @@ pub fn extract_llm_usage_micro_usd(route_name: &str, body: &[u8]) -> Option<u64>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProxyCallRecord {
     call_id: String,
+    #[serde(default)]
     day_bucket: String,
     route: String,
     reserved_micro_usd: u64,
@@ -1546,15 +1559,24 @@ impl ProxySpendLedger {
                 pending_audit: Vec::new(),
             });
         }
-        let snap: ProxySpendSnapshot =
+        let mut snap: ProxySpendSnapshot =
             serde_json::from_str(&raw).map_err(|e| format!("corrupt proxy spend ledger: {e}"))?;
-        if snap.schema_version != LEDGER_SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported proxy spend ledger schema_version {} (expected {LEDGER_SCHEMA_VERSION})",
-                snap.schema_version
-            ));
+        match snap.schema_version {
+            LEDGER_SCHEMA_VERSION => Ok(snap),
+            1 => {
+                snap.schema_version = LEDGER_SCHEMA_VERSION;
+                let fallback_day = utc_day_bucket_now();
+                for call in snap.calls.values_mut() {
+                    if call.day_bucket.is_empty() {
+                        call.day_bucket = fallback_day.clone();
+                    }
+                }
+                Ok(snap)
+            }
+            other => Err(format!(
+                "unsupported proxy spend ledger schema_version {other} (expected 1 or {LEDGER_SCHEMA_VERSION})"
+            )),
         }
-        Ok(snap)
     }
 
     fn save_atomic(&self, snap: &ProxySpendSnapshot) -> Result<(), String> {
@@ -2222,6 +2244,60 @@ mod tests {
         let p2 = stable_spend_ledger_path(&dir.join("mothership-ambient-999.jsonl"), "mothership-ambient");
         assert_eq!(p1, p2);
         assert_eq!(p1.file_name().unwrap(), "mothership-ambient.spend.json");
+
+        // Explicit schema v1 -> v2 migration preserves outstanding reservations & consumed nonces!
+        let v1_ledger_path = dir.join("v1_ledger.json");
+        let v1_json = serde_json::json!({
+            "schema_version": 1,
+            "consumed_nonces": ["alice:n-old"],
+            "operations": {
+                "op-v1": {
+                    "op_id": "op-v1",
+                    "tenant_id": "alice",
+                    "day_bucket": "2026-12-18",
+                    "capability": "transfer",
+                    "payload_sha256": "sha256:abc",
+                    "policy_digest": "sha256:pol",
+                    "reserved_micro_usd": 200_000_000u64,
+                    "settled_micro_usd": 0u64,
+                    "provider_contract": "idempotent_reconcilable",
+                    "state": "outcome_unknown",
+                    "created_at_unix_ms": 100u64,
+                    "updated_at_unix_ms": 100u64
+                }
+            }
+        });
+        fs::write(&v1_ledger_path, serde_json::to_string_pretty(&v1_json).unwrap()).unwrap();
+        let migrated_gate = DurableGate::open_fail_closed(
+            &toml,
+            &lock,
+            &[],
+            v1_ledger_path,
+            dir.join("v1_audit.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(migrated_gate.consumed_micro_usd("alice", "2026-12-18").unwrap(), 200_000_000);
+        let migrated_op = migrated_gate.get_operation("alice", "op-v1").unwrap().unwrap();
+        assert_eq!(migrated_op.attempt_id, "op-v1-migrated-v1");
+
+        // v1 ProxySpendLedger migrates cleanly to v2 as well
+        let v1_spend_path = dir.join("v1_spend.json");
+        let today = utc_day_bucket_now();
+        let v1_spend_json = serde_json::json!({
+            "schema_version": 1,
+            "calls": {
+                "c1": {
+                    "call_id": "c1",
+                    "route": "anthropic",
+                    "reserved_micro_usd": 15_000u64,
+                    "settled_micro_usd": 12_000u64,
+                    "state": "settled"
+                }
+            }
+        });
+        fs::write(&v1_spend_path, serde_json::to_string_pretty(&v1_spend_json).unwrap()).unwrap();
+        let migrated_spend = ProxySpendLedger::open(v1_spend_path, 50_000);
+        assert_eq!(migrated_spend.consumed_micro_usd_for_day(&today).unwrap(), 12_000);
 
         let _ = fs::remove_dir_all(&dir);
     }

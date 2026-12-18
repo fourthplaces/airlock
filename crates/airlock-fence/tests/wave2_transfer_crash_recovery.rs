@@ -28,9 +28,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use airlock_gate::{
     canonical_payload_sha256, extract_llm_usage_micro_usd, verify_audit_chain, AuditEntry,
     DispatchBlock, DurableExecutionRequest, DurableGate, ExecutionState, OperatorKeypair,
-    ProviderContract, ProviderLookup, ProxySpendLedger, SignedApproval, StoreBroker, StoreError,
-    StorePolicy, TablePolicy, TenantAuthenticator, TenantSessionToken, TrustManifest,
-    STORE_POLICY_SCHEMA_VERSION,
+    OperatorPubkey, ProviderContract, ProviderLookup, ProxySpendLedger, SignedApproval,
+    StoreBroker, StoreError, StorePolicy, TablePolicy, TenantAuthenticator, TenantSessionToken,
+    TrustManifest, STORE_POLICY_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -333,12 +333,35 @@ struct WorkerJob {
     ledger_path: String,
     audit_log_path: String,
     authenticated_caller: String,
+    #[serde(default)]
+    session_token: Option<TenantSessionToken>,
+    #[serde(default)]
+    auth_issuer_pubkey: Option<String>,
+    #[serde(default)]
+    broker_db_path: Option<String>,
     provider_contract: ProviderContract,
     payload: TransferPayload,
     approval: SignedApproval,
     now_unix_ms: u64,
     pause_after_commit: bool,
     recover_on_start: bool,
+}
+
+fn default_transfer_store_policy() -> StorePolicy {
+    let mut tables = std::collections::BTreeMap::new();
+    tables.insert(
+        "transfers".into(),
+        TablePolicy {
+            table: "transfers".into(),
+            owner_column: "tenant_id".into(),
+            cas_column: Some("rev".into()),
+            allow_delete: false,
+        },
+    );
+    StorePolicy {
+        schema_version: STORE_POLICY_SCHEMA_VERSION,
+        tables,
+    }
 }
 
 fn query_provider_transfer(provider_addr: &str, op_id: &str, reserved: u64) -> ProviderLookup {
@@ -381,22 +404,53 @@ fn run_airlock_durable_worker(job: &WorkerJob) -> Result<String, String> {
         PathBuf::from(&job.audit_log_path),
     )?;
 
+    // Verify inbound Ed25519 tenant session token when provided (unforgeable `VerifiedTenant` path).
+    let verified_tenant = match (&job.session_token, &job.auth_issuer_pubkey) {
+        (Some(tok), Some(issuer_encoded)) => {
+            let issuer_pk = OperatorPubkey::parse(issuer_encoded).map_err(|e| e.to_string())?;
+            let auth = TenantAuthenticator::new(vec![issuer_pk]).map_err(|e| e.to_string())?;
+            Some(auth.verify(tok, job.now_unix_ms).map_err(|e| format!("AUTH_DENIED: {e:?}"))?)
+        }
+        _ => None,
+    };
+
     // On restart after SIGKILL, run deterministic recovery for any in-flight `Dispatching` ops
-    // BEFORE accepting new/replayed commands.
+    // BEFORE accepting new/replayed commands, and persist reconciled commits into StoreBroker if configured.
     if job.recover_on_start {
-        gate.recover_in_flight(
+        let recovered = gate.recover_in_flight(
             job.now_unix_ms,
             &job.provider_addr,
             "/transfers",
             |op| query_provider_transfer(&job.provider_addr, &op.op_id, op.reserved_micro_usd),
         )?;
+        if let (Some(broker_db), Some(vt)) = (&job.broker_db_path, &verified_tenant) {
+            let broker = StoreBroker::open(default_transfer_store_policy(), PathBuf::from(broker_db))
+                .map_err(|e| format!("broker open: {e:?}"))?;
+            for rec in &recovered {
+                if rec.state == ExecutionState::ReconciledCommitted && rec.tenant_id == vt.tenant_id() {
+                    let _ = broker.put_new(
+                        vt,
+                        "transfers",
+                        &rec.op_id,
+                        &serde_json::json!({
+                            "op_id": rec.op_id,
+                            "settled_micro_usd": rec.settled_micro_usd,
+                            "state": "reconciled_committed"
+                        }),
+                    );
+                }
+            }
+        }
     }
 
     let payload_val = serde_json::to_value(&job.payload).map_err(|e| e.to_string())?;
     let payload_sha256 = canonical_payload_sha256(&payload_val);
 
     let req = DurableExecutionRequest {
-        authenticated_tenant: job.authenticated_caller.clone(),
+        authenticated_tenant: verified_tenant
+            .as_ref()
+            .map(|vt| vt.tenant_id().to_string())
+            .unwrap_or_else(|| job.authenticated_caller.clone()),
         resource_owner: job.payload.account_owner.clone(),
         op_id: job.payload.op_id.clone(),
         day_bucket: DAY_BUCKET.to_string(),
@@ -411,7 +465,11 @@ fn run_airlock_durable_worker(job: &WorkerJob) -> Result<String, String> {
     };
 
     // Phase 1: Atomic flock + fsync durable reservation + pre-dispatch AuditLedger write!
-    let permit = match gate.begin_dispatch(&req) {
+    let permit = match &verified_tenant {
+        Some(vt) => gate.begin_dispatch_verified(vt, req),
+        None => gate.begin_dispatch(&req),
+    };
+    let permit = match permit {
         Ok(p) => p,
         Err(block) => return Err(format!("BLOCKED: {block:?}")),
     };
@@ -477,7 +535,7 @@ fn run_airlock_durable_worker(job: &WorkerJob) -> Result<String, String> {
         return Err(format!("non-200 provider response: {}", resp.lines().next().unwrap_or("")));
     }
 
-    // Phase 3: Durable settlement (strictly after confirmed HTTP 200!)
+    // Phase 3: Durable settlement (strictly after confirmed HTTP 200!) + optional StoreBroker record
     gate.settle(
         &permit,
         job.payload.amount_micro_usd,
@@ -486,6 +544,20 @@ fn run_airlock_durable_worker(job: &WorkerJob) -> Result<String, String> {
         &job.provider_addr,
         "/transfers",
     )?;
+    if let (Some(broker_db), Some(vt)) = (&job.broker_db_path, &verified_tenant) {
+        let broker = StoreBroker::open(default_transfer_store_policy(), PathBuf::from(broker_db))
+            .map_err(|e| format!("broker open: {e:?}"))?;
+        let _ = broker.put_new(
+            vt,
+            "transfers",
+            &job.payload.op_id,
+            &serde_json::json!({
+                "op_id": job.payload.op_id,
+                "settled_micro_usd": job.payload.amount_micro_usd,
+                "state": "settled"
+            }),
+        );
+    }
 
     Ok(resp)
 }
@@ -586,9 +658,13 @@ fn wave2_acceptance_500_usd_sigkill_replay_concurrency_and_tenant_isolation() {
     let dir = make_temp_dir("idempotent");
     let provider = SqliteBankProvider::start(&dir, ProviderMode::IdempotentReconcilable);
     let alice_key = OperatorKeypair::generate("alice").expect("alice keypair");
+    let auth_issuer = OperatorKeypair::generate("auth-gateway").expect("auth issuer");
+    let alice_tok = TenantSessionToken::sign(&auth_issuer, "alice", "sess-a1", NOW_MS - 10, EXPIRES_FUTURE_MS);
+    let bob_tok = TenantSessionToken::sign(&auth_issuer, "bob", "sess-b1", NOW_MS - 10, EXPIRES_FUTURE_MS);
     let (toml_path, lock_path, policy_digest) = write_signed_transfer_policy(&dir, &alice_key);
     let ledger_path = dir.join("execution_ledger.json");
     let audit_path = dir.join("audit.jsonl");
+    let broker_db_path = dir.join("broker_transfers.sqlite");
 
     // 1. Alice approves a $300 transfer (bound to tenant, op_id, payload, policy, expiry)
     let tx1 = TransferPayload {
@@ -617,6 +693,9 @@ fn wave2_acceptance_500_usd_sigkill_replay_concurrency_and_tenant_isolation() {
         ledger_path: ledger_path.to_string_lossy().into(),
         audit_log_path: audit_path.to_string_lossy().into(),
         authenticated_caller: "alice".into(),
+        session_token: Some(alice_tok.clone()),
+        auth_issuer_pubkey: Some(auth_issuer.pubkey().to_encoded()),
+        broker_db_path: Some(broker_db_path.to_string_lossy().into()),
         provider_contract: ProviderContract::IdempotentReconcilable,
         payload: tx1.clone(),
         approval: tx1_approval.clone(),
@@ -686,6 +765,9 @@ fn wave2_acceptance_500_usd_sigkill_replay_concurrency_and_tenant_isolation() {
         ledger_path: ledger_path.to_string_lossy().into(),
         audit_log_path: audit_path.to_string_lossy().into(),
         authenticated_caller: "alice".into(),
+        session_token: Some(alice_tok.clone()),
+        auth_issuer_pubkey: Some(auth_issuer.pubkey().to_encoded()),
+        broker_db_path: Some(broker_db_path.to_string_lossy().into()),
         provider_contract: ProviderContract::IdempotentReconcilable,
         payload: tx2,
         approval: tx2_approval,
@@ -732,6 +814,9 @@ fn wave2_acceptance_500_usd_sigkill_replay_concurrency_and_tenant_isolation() {
         ledger_path: ledger_path.to_string_lossy().into(),
         audit_log_path: audit_path.to_string_lossy().into(),
         authenticated_caller: "bob".into(),
+        session_token: Some(bob_tok.clone()),
+        auth_issuer_pubkey: Some(auth_issuer.pubkey().to_encoded()),
+        broker_db_path: Some(broker_db_path.to_string_lossy().into()),
         provider_contract: ProviderContract::IdempotentReconcilable,
         payload: tx3,
         approval: tx3_approval,
@@ -756,25 +841,39 @@ fn wave2_acceptance_500_usd_sigkill_replay_concurrency_and_tenant_isolation() {
     assert_eq!(provider.transfer_count(), 1);
     assert_eq!(provider.total_transferred_micro_usd("alice"), THREE_HUNDRED_USD);
 
-    // 7. Verify hash-chained AuditLedger reconstructs the entire crash + recovery timeline IN ORDER
+    // 7. Verify hash-chained AuditLedger reconstructs the EXACT crash + recovery timeline & balance
     let audit_entries = read_verified_audit_entries(&audit_path).expect("valid hash chain");
     let events: Vec<&str> = audit_entries.iter().map(|e| e.event.as_str()).collect();
-    let expected_order = [
-        "transfer_reserved",
-        "transfer_dispatching",
-        "transfer_reconciled_committed",
-        "replay_denied",
-        "budget_denied",
-        "tenant_denied",
-    ];
-    let mut cursor = 0usize;
-    for expected in expected_order {
-        let rel = events[cursor..]
-            .iter()
-            .position(|&ev| ev == expected)
-            .unwrap_or_else(|| panic!("missing ordered event `{expected}` after index {cursor}: {events:?}"));
-        cursor += rel + 1;
-    }
+    assert_eq!(
+        events,
+        vec![
+            "transfer_reserved",
+            "transfer_dispatching",
+            "transfer_reconciled_committed",
+            "replay_denied",
+            "budget_denied",
+            "tenant_denied",
+        ],
+        "expected exact 6-event audit timeline with zero duplicates or stray entries"
+    );
+    let audit_metered_sum: u64 = audit_entries.iter().map(|e| e.est_micro_usd).sum();
+    assert_eq!(
+        audit_metered_sum, THREE_HUNDRED_USD,
+        "audit metered total must equal exactly $300.00 (no double-counting)"
+    );
+
+    // 8. Verify reconciled transfer was persisted into brokered SQLite under Alice and hidden from Bob!
+    let auth_check = TenantAuthenticator::new(vec![auth_issuer.pubkey()]).unwrap();
+    let vt_alice = auth_check.verify(&alice_tok, NOW_MS + 30).unwrap();
+    let vt_bob = auth_check.verify(&bob_tok, NOW_MS + 30).unwrap();
+    let broker_check = StoreBroker::open(default_transfer_store_policy(), broker_db_path).unwrap();
+    let alice_row = broker_check.get(&vt_alice, "transfers", "tx-alice-300-1").unwrap();
+    assert!(alice_row.is_some(), "Alice must see her reconciled transfer in StoreBroker");
+    assert_eq!(
+        broker_check.get(&vt_bob, "transfers", "tx-alice-300-1").unwrap(),
+        None,
+        "Bob must NOT see Alice's transfer in StoreBroker"
+    );
 
     // Verify Bob also cannot read Alice's ledger record
     let gate = DurableGate::open_fail_closed(
@@ -802,6 +901,8 @@ fn wave2_acceptance_non_idempotent_provider_surfaces_outcome_unknown_and_holds_r
     let dir = make_temp_dir("non_idempotent");
     let provider = SqliteBankProvider::start(&dir, ProviderMode::NonIdempotent);
     let alice_key = OperatorKeypair::generate("alice").expect("alice keypair");
+    let auth_issuer = OperatorKeypair::generate("auth-gateway").expect("auth issuer");
+    let alice_tok = TenantSessionToken::sign(&auth_issuer, "alice", "sess-nonidem", NOW_MS - 10, EXPIRES_FUTURE_MS);
     let (toml_path, lock_path, policy_digest) = write_signed_transfer_policy(&dir, &alice_key);
     let ledger_path = dir.join("execution_ledger.json");
     let audit_path = dir.join("audit.jsonl");
@@ -832,6 +933,9 @@ fn wave2_acceptance_non_idempotent_provider_surfaces_outcome_unknown_and_holds_r
         ledger_path: ledger_path.to_string_lossy().into(),
         audit_log_path: audit_path.to_string_lossy().into(),
         authenticated_caller: "alice".into(),
+        session_token: Some(alice_tok.clone()),
+        auth_issuer_pubkey: Some(auth_issuer.pubkey().to_encoded()),
+        broker_db_path: None,
         provider_contract: ProviderContract::AtMostOnceNoRetry,
         payload: tx1,
         approval: tx1_approval,
@@ -900,6 +1004,9 @@ fn wave2_acceptance_non_idempotent_provider_surfaces_outcome_unknown_and_holds_r
         ledger_path: ledger_path.to_string_lossy().into(),
         audit_log_path: audit_path.to_string_lossy().into(),
         authenticated_caller: "alice".into(),
+        session_token: Some(alice_tok.clone()),
+        auth_issuer_pubkey: Some(auth_issuer.pubkey().to_encoded()),
+        broker_db_path: None,
         provider_contract: ProviderContract::AtMostOnceNoRetry,
         payload: tx2,
         approval: tx2_approval,
@@ -933,6 +1040,8 @@ fn wave2_acceptance_concurrent_300_usd_race_enforces_500_ceiling() {
     let dir = make_temp_dir("concurrent_race");
     let provider = SqliteBankProvider::start(&dir, ProviderMode::IdempotentReconcilable);
     let alice_key = OperatorKeypair::generate("alice").expect("alice keypair");
+    let auth_issuer = OperatorKeypair::generate("auth-gateway").expect("auth issuer");
+    let alice_tok = TenantSessionToken::sign(&auth_issuer, "alice", "sess-race", NOW_MS - 10, EXPIRES_FUTURE_MS);
     let (toml_path, lock_path, policy_digest) = write_signed_transfer_policy(&dir, &alice_key);
     let ledger_path = dir.join("execution_ledger.json");
     let audit_path = dir.join("audit.jsonl");
@@ -963,12 +1072,15 @@ fn wave2_acceptance_concurrent_300_usd_race_enforces_500_ceiling() {
             ledger_path: ledger_path.to_string_lossy().into(),
             audit_log_path: audit_path.to_string_lossy().into(),
             authenticated_caller: "alice".into(),
+            session_token: Some(alice_tok.clone()),
+            auth_issuer_pubkey: Some(auth_issuer.pubkey().to_encoded()),
+            broker_db_path: None,
             provider_contract: ProviderContract::IdempotentReconcilable,
             payload: tx,
             approval,
             now_unix_ms: NOW_MS,
             pause_after_commit: false,
-            recover_on_start: false,
+            recover_on_start: true,
         }
     };
 
