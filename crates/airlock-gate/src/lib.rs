@@ -56,8 +56,10 @@ impl<T> Public<T> {
     pub fn into_inner(self) -> T {
         self.0
     }
+}
 
-    pub fn as_ref(&self) -> &T {
+impl<T> AsRef<T> for Public<T> {
+    fn as_ref(&self) -> &T {
         &self.0
     }
 }
@@ -349,7 +351,7 @@ pub fn verify_protected_files(
         }
     }
     // Also catch a new file dropped inside a locked protected directory (e.g., `dev/xtask/`).
-    for (path, _) in &current_hashes {
+    for path in current_hashes.keys() {
         if !locked_hashes.contains_key(path) {
             let under_existing_dir = locked_hashes.keys().any(|k| {
                 k.rsplit_once('/').is_some_and(|(dir, _)| path.starts_with(&format!("{dir}/")))
@@ -1014,10 +1016,10 @@ pub fn approver_matches(allowed: &str, signer: &str) -> bool {
     if allowed == signer {
         return true;
     }
-    if allowed.starts_with("pool:") || allowed.starts_with("role:") {
-        if let Some(member) = signer.strip_prefix(allowed).and_then(|rest| rest.strip_prefix('/')) {
-            return !member.trim().is_empty();
-        }
+    if (allowed.starts_with("pool:") || allowed.starts_with("role:"))
+        && let Some(member) = signer.strip_prefix(allowed).and_then(|rest| rest.strip_prefix('/'))
+    {
+        return !member.trim().is_empty();
     }
     false
 }
@@ -1116,10 +1118,9 @@ impl Gate {
                     .approvers
                     .iter()
                     .any(|allowed| approver_matches(allowed, &approval.approver))
+                    && valid_signers.insert(approval.approver.clone())
                 {
-                    if valid_signers.insert(approval.approver.clone()) {
-                        batch_nonce_keys.push(nonce_key);
-                    }
+                    batch_nonce_keys.push(nonce_key);
                 }
             }
             if (valid_signers.len() as u32) < cap.quorum {
@@ -1474,39 +1475,39 @@ pub mod bar {
             for item in item_lists {
                 let kind = item["type"].as_str().unwrap_or("");
                 let p = &item["props"];
-                if let Some(url) = p["url"].as_str() {
-                    if !url.is_empty() {
-                        if kind == "event" {
-                            let day = p["day"].as_str().unwrap_or("");
-                            let title = p["title"].as_str().unwrap_or("");
-                            let key = format!("{url}|{day}|{title}");
-                            if !seen_event_keys.insert(key) {
-                                flags.push(BarFlag {
-                                    rule: "BAR-DUP-EVENT",
-                                    site: site_name.into(),
-                                    page: path.clone(),
-                                    detail: format!("duplicate event `{title}` on `{day}` ({url})"),
-                                });
-                            }
-                        } else if !seen_article_urls.insert(url.to_string()) {
+                if let Some(url) = p["url"].as_str()
+                    && !url.is_empty()
+                {
+                    if kind == "event" {
+                        let day = p["day"].as_str().unwrap_or("");
+                        let title = p["title"].as_str().unwrap_or("");
+                        let key = format!("{url}|{day}|{title}");
+                        if !seen_event_keys.insert(key) {
                             flags.push(BarFlag {
-                                rule: "BAR-DUP-ARTICLE-URL",
+                                rule: "BAR-DUP-EVENT",
                                 site: site_name.into(),
                                 page: path.clone(),
-                                detail: format!("duplicate non-event URL `{url}` on page"),
+                                detail: format!("duplicate event `{title}` on `{day}` ({url})"),
                             });
                         }
-                    }
-                }
-                if let Some(title) = p["title"].as_str() {
-                    if title.trim_end().ends_with('.') {
+                    } else if !seen_article_urls.insert(url.to_string()) {
                         flags.push(BarFlag {
-                            rule: "BAR-TITLE-PERIOD",
+                            rule: "BAR-DUP-ARTICLE-URL",
                             site: site_name.into(),
                             page: path.clone(),
-                            detail: format!("title ends with period: `{}`", title.chars().take(60).collect::<String>()),
+                            detail: format!("duplicate non-event URL `{url}` on page"),
                         });
                     }
+                }
+                if let Some(title) = p["title"].as_str()
+                    && title.trim_end().ends_with('.')
+                {
+                    flags.push(BarFlag {
+                        rule: "BAR-TITLE-PERIOD",
+                        site: site_name.into(),
+                        page: path.clone(),
+                        detail: format!("title ends with period: `{}`", title.chars().take(60).collect::<String>()),
+                    });
                 }
                 for text_key in ["sentence", "line", "text"] {
                     if let Some(raw) = p[text_key].as_str() {

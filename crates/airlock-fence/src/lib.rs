@@ -30,8 +30,7 @@ fn escape_quoted(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', " ")
-        .replace('\r', "")
-        .replace('\0', "")
+        .replace(['\r', '\0'], "")
 }
 
 /// Converts an ASCII string into a case-insensitive Seatbelt regex fragment so macOS
@@ -204,13 +203,13 @@ pub fn emit_seatbelt_for_session(
         let _ = writeln!(&mut out, "(allow network-bind (local ip \"localhost:*\"))");
         let _ = writeln!(&mut out, "(allow network-inbound (local ip \"localhost:*\"))");
         let _ = writeln!(&mut out, "(allow network-outbound (remote ip \"localhost:*\"))");
-    } else if !local_only {
-        if let Some(port) = proxy_port {
-            let _ = writeln!(
-                &mut out,
-                "(allow network-outbound (remote ip \"localhost:{port}\"))"
-            );
-        }
+    } else if !local_only
+        && let Some(port) = proxy_port
+    {
+        let _ = writeln!(
+            &mut out,
+            "(allow network-outbound (remote ip \"localhost:{port}\"))"
+        );
     }
     for d in &fence.allow_domains {
         let _ = writeln!(&mut out, ";; proxy-pinned outbound domain: {}", escape_quoted(d));

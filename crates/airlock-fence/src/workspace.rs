@@ -188,11 +188,11 @@ pub fn emit_workspace_seatbelt(spec: &WorkspaceCageSpec) -> String {
         let claude_dir = h.join(".claude");
         canon_state_dirs.iter().any(|st| st == &claude_dir)
     });
-    if claude_state_enabled {
-        if let Some(ref h) = canon_home {
-            let escaped_home = escape_quoted(&h.to_string_lossy()).replace('.', "[.]");
-            let _ = writeln!(&mut out, "  (regex #\"^{escaped_home}/[.]claude[.]json([.].+)?$\")");
-        }
+    if claude_state_enabled
+        && let Some(ref h) = canon_home
+    {
+        let escaped_home = escape_quoted(&h.to_string_lossy()).replace('.', "[.]");
+        let _ = writeln!(&mut out, "  (regex #\"^{escaped_home}/[.]claude[.]json([.].+)?$\")");
     }
     let _ = writeln!(&mut out, ")");
 
@@ -209,11 +209,11 @@ pub fn emit_workspace_seatbelt(spec: &WorkspaceCageSpec) -> String {
     for st in &canon_state_dirs {
         push_subpath(&mut out, st);
     }
-    if claude_state_enabled {
-        if let Some(ref h) = canon_home {
-            let escaped_home = escape_quoted(&h.to_string_lossy()).replace('.', "[.]");
-            let _ = writeln!(&mut out, "  (regex #\"^{escaped_home}/[.]claude[.]json([.].+)?$\")");
-        }
+    if claude_state_enabled
+        && let Some(ref h) = canon_home
+    {
+        let escaped_home = escape_quoted(&h.to_string_lossy()).replace('.', "[.]");
+        let _ = writeln!(&mut out, "  (regex #\"^{escaped_home}/[.]claude[.]json([.].+)?$\")");
     }
     if let Some(ref h) = canon_home {
         for cache_rel in [".cargo/registry", ".cargo/git", ".npm", ".pnpm-store", ".cache", "Library/Caches"] {

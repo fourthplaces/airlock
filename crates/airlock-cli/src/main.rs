@@ -23,17 +23,24 @@ use airlock_gate::{
 
 fn default_lock_path(toml_path: &Path) -> PathBuf {
     let mut p = toml_path.to_path_buf();
-    let stem = toml_path.file_stem().and_then(|s| s.to_str()).unwrap_or("trust");
-    let clean = stem.strip_suffix(".trust").unwrap_or(stem);
-    p.set_file_name(format!("{clean}.trust.lock"));
+    let name = toml_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("trust.toml");
+    let lock_name = if let Some(prefix) = name.strip_suffix(".toml") {
+        format!("{prefix}.lock")
+    } else {
+        format!("{name}.lock")
+    };
+    p.set_file_name(lock_name);
     p
 }
 
 fn default_key_path() -> PathBuf {
-    if let Ok(explicit) = env::var("AIRLOCK_KEY_FILE") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
-        }
+    if let Ok(explicit) = env::var("AIRLOCK_KEY_FILE")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit);
     }
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".config/airlock/operator.key")
@@ -114,10 +121,10 @@ fn resolve_trusted_pubkeys(
         let key_path = find_flag(args, start_idx, "--key-file")
             .map(PathBuf::from)
             .unwrap_or_else(default_key_path);
-        if key_path.exists() {
-            if let Ok(kp) = OperatorKeypair::load_from_file(&key_path) {
-                keys.push(kp.pubkey());
-            }
+        if key_path.exists()
+            && let Ok(kp) = OperatorKeypair::load_from_file(&key_path)
+        {
+            keys.push(kp.pubkey());
         }
     }
     Ok(keys)

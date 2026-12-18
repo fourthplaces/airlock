@@ -78,10 +78,10 @@ fn send_response(stream: &mut TcpStream, status: &str, content_type: &str, body:
 
 fn extract_header<'a>(headers_block: &'a str, name: &str) -> Option<&'a str> {
     for line in headers_block.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case(name) {
-                return Some(v.trim());
-            }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(v.trim());
         }
     }
     None
@@ -468,11 +468,9 @@ pub fn serve_with_store(
         signer_keypair,
         trusted_pubkeys,
     }));
-    for incoming in listener.incoming() {
-        if let Ok(stream) = incoming {
-            let st = Arc::clone(&state);
-            std::thread::spawn(move || handle_client(stream, st));
-        }
+    for stream in listener.incoming().flatten() {
+        let st = Arc::clone(&state);
+        std::thread::spawn(move || handle_client(stream, st));
     }
     Ok(())
 }
@@ -1312,10 +1310,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let st_bg = Arc::clone(&state);
         std::thread::spawn(move || {
-            for incoming in listener.incoming().take(2) {
-                if let Ok(stream) = incoming {
-                    handle_client(stream, Arc::clone(&st_bg));
-                }
+            for stream in listener.incoming().take(2).flatten() {
+                handle_client(stream, Arc::clone(&st_bg));
             }
         });
 

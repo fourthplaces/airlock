@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "airlock-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "airlock-fence",
  "airlock-gate",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "airlock-fence"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "airlock-gate",
  "libc",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "airlock-gate"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "airlock-sidecar"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "airlock-gate",
  "serde",

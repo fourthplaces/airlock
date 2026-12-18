@@ -141,7 +141,7 @@ pub const STRIPPED_SECRET_ENV_VARS: &[&str] = &[
 
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -158,6 +158,8 @@ fn base64_encode(input: &[u8]) -> String {
 /// Callback invoked immediately when a new unlisted domain is paused for user approval.
 pub type DomainHoldCallback = Arc<dyn Fn(PendingDomainHold) + Send + Sync>;
 
+type PendingHoldWaiter = Arc<(Mutex<HoldWaiter>, Condvar)>;
+
 struct ProxyState {
     manifest: TrustManifest,
     allow_domains: Vec<String>,
@@ -169,7 +171,7 @@ struct ProxyState {
     /// Optional push callback for outer desktop hosts (e.g., Mothership modal — 0ms polling!).
     on_hold_cb: RwLock<Option<DomainHoldCallback>>,
     /// Coalesced live domain holds keyed by normalized host (so 5 parallel requests to `docs.rs` prompt ONCE).
-    pending_holds: Mutex<BTreeMap<String, Arc<(Mutex<HoldWaiter>, Condvar)>>>,
+    pending_holds: Mutex<BTreeMap<String, PendingHoldWaiter>>,
     next_hold_seq: AtomicU64,
     routes: BTreeMap<String, SecretRoute>,
     ledger: Arc<AuditLedger>,
@@ -397,10 +399,10 @@ fn send_http_err(stream: &mut TcpStream, status: &str, msg: &str) {
 
 fn get_header<'a>(headers_str: &'a str, name: &str) -> Option<&'a str> {
     for line in headers_str.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case(name) {
-                return Some(v.trim());
-            }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(v.trim());
         }
     }
     None
@@ -703,10 +705,10 @@ fn await_dynamic_domain_decision(state: &Arc<ProxyState>, host: &str, port: u16)
 
     if is_leader {
         let hold_info = waiter_arc.0.lock().unwrap().info.clone();
-        if let Ok(cb_guard) = state.on_hold_cb.read() {
-            if let Some(cb) = cb_guard.as_ref() {
-                cb(hold_info.clone());
-            }
+        if let Ok(cb_guard) = state.on_hold_cb.read()
+            && let Some(cb) = cb_guard.as_ref()
+        {
+            cb(hold_info.clone());
         }
         if matches!(state.hold_mode, DomainHoldMode::NativeMacOsPrompt { .. }) {
             let st_bg = Arc::clone(state);
@@ -731,10 +733,10 @@ fn await_dynamic_domain_decision(state: &Arc<ProxyState>, host: &str, port: u16)
     };
     drop(guard);
 
-    if is_leader {
-        if let Ok(mut map) = state.pending_holds.lock() {
-            map.remove(host);
-        }
+    if is_leader
+        && let Ok(mut map) = state.pending_holds.lock()
+    {
+        map.remove(host);
     }
     decision
 }
