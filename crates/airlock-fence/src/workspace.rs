@@ -20,6 +20,11 @@ pub const AIRLOCK_PROXY_PORT_ENV: &str = "AIRLOCK_PROXY_PORT";
 pub struct WorkspaceCageSpec {
     pub worktree_path: PathBuf,
     pub extra_allowed_paths: Vec<PathBuf>,
+    /// Subpaths strictly inside `worktree_path` (or `extra_allowed_paths`) that MUST be
+    /// kernel-cut out (`PrivateLocalOnly` enclaves / foreign mounts). Enforced last-match-wins
+    /// on macOS Seatbelt (`deny file-read* file-write*` + parent-rename `file-write-unlink` lock)
+    /// and overlaid with `--tmpfs` on Linux `bwrap`.
+    pub denied_subpaths: Vec<PathBuf>,
     /// True for editable worktree sessions; false for Plan / ReadOnly / CleanRoom.
     pub writable: bool,
     /// True for Local-Only private rooms (zero external egress, zero proxy).
@@ -38,7 +43,26 @@ pub struct WorkspaceCageSpec {
 }
 
 fn canon_best_effort(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    // Canonicalize the deepest existing ancestor so symlinks like `/var` -> `/private/var`
+    // match `canon_wt` even if `p` does not exist yet.
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut canon_parent) = fs::canonicalize(parent) {
+            for comp in missing.into_iter().rev() {
+                canon_parent.push(comp);
+            }
+            return canon_parent;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
 }
 
 fn push_subpath(out: &mut String, path: &Path) {
@@ -71,6 +95,11 @@ pub fn emit_workspace_seatbelt(spec: &WorkspaceCageSpec) -> String {
     let canon_wt = canon_best_effort(&spec.worktree_path);
     let canon_extras: Vec<PathBuf> = spec
         .extra_allowed_paths
+        .iter()
+        .map(|p| canon_best_effort(p))
+        .collect();
+    let canon_denied: Vec<PathBuf> = spec
+        .denied_subpaths
         .iter()
         .map(|p| canon_best_effort(p))
         .collect();
@@ -329,6 +358,52 @@ pub fn emit_workspace_seatbelt(spec: &WorkspaceCageSpec) -> String {
     }
     let _ = writeln!(&mut out, ")");
 
+    // 5b. Last-match-wins HARD CUTOUTS for sealed descendants (`PrivateLocalOnly` enclaves /
+    // foreign mounts) + parent-rename anti-smuggling lock so an ancestor agent cannot `mv`
+    // an intermediate directory to escape static Seatbelt path matching.
+    if !canon_denied.is_empty() {
+        let _ = writeln!(&mut out, "(deny file-read* file-write*");
+        for denied in &canon_denied {
+            push_subpath(&mut out, denied);
+        }
+        let _ = writeln!(&mut out, ")");
+
+        let mut rename_locked: std::collections::BTreeSet<PathBuf> =
+            std::collections::BTreeSet::new();
+        let granted_roots: Vec<&PathBuf> = std::iter::once(&canon_wt)
+            .chain(canon_extras.iter())
+            .collect();
+        for denied in &canon_denied {
+            for root in &granted_roots {
+                if denied.starts_with(root) && denied != *root {
+                    let mut cur = denied.parent();
+                    while let Some(anc) = cur {
+                        if anc.starts_with(root) {
+                            rename_locked.insert(anc.to_path_buf());
+                            if anc == root.as_path() {
+                                break;
+                            }
+                            cur = anc.parent();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !rename_locked.is_empty() {
+            let _ = writeln!(
+                &mut out,
+                ";; Anti-smuggling lock: prevent renaming/unlinking ancestors of sealed cutouts"
+            );
+            let _ = writeln!(&mut out, "(deny file-write-unlink");
+            for anc in &rename_locked {
+                push_literal(&mut out, anc);
+            }
+            let _ = writeln!(&mut out, ")");
+        }
+    }
+
     // 6. Desktop spyware wall (clipboard, screen capture, accessibility)
     let _ = writeln!(&mut out, "(deny mach-lookup");
     let _ = writeln!(&mut out, "  (global-name \"com.apple.pasteboard.1\")");
@@ -405,6 +480,16 @@ pub fn build_workspace_bwrap_args(
             args.extend([flag.into(), s.clone(), s]);
         }
     }
+    // Overlay sealed descendants (`PrivateLocalOnly` enclaves / foreign mounts) with empty
+    // read-only tmpfs mounts AFTER binding `canon_wt` / `extra_allowed_paths`. Because mountpoints
+    // are active, Linux also returns `EBUSY` on any attempt to rename an intermediate ancestor.
+    for denied in &spec.denied_subpaths {
+        let cd = canon_best_effort(denied);
+        if cd.is_dir() {
+            let s = cd.to_string_lossy().to_string();
+            args.extend(["--tmpfs".into(), s.clone(), "--remount-ro".into(), s]);
+        }
+    }
     for st in &spec.runtime_state_dirs {
         let cs = canon_best_effort(st);
         if cs.exists() {
@@ -427,6 +512,7 @@ mod tests {
         let spec = WorkspaceCageSpec {
             worktree_path: PathBuf::from("/Users/test/Developer/project-a"),
             extra_allowed_paths: vec![PathBuf::from("/Users/test/Developer/shared-lib")],
+            denied_subpaths: Vec::new(),
             writable: true,
             local_only: false,
             home_dir: Some(PathBuf::from("/Users/test")),
@@ -512,6 +598,7 @@ mod tests {
             let spec = WorkspaceCageSpec {
                 worktree_path: work_dir.clone(),
                 extra_allowed_paths: Vec::new(),
+                denied_subpaths: Vec::new(),
                 writable: true,
                 local_only: false,
                 home_dir: Some(PathBuf::from(&home)),
@@ -557,6 +644,7 @@ mod tests {
         let spec = WorkspaceCageSpec {
             worktree_path: work_dir.clone(),
             extra_allowed_paths: Vec::new(),
+            denied_subpaths: Vec::new(),
             writable: true,
             local_only: true,
             home_dir: Some(PathBuf::from(&home)),
@@ -645,5 +733,148 @@ mod tests {
 
         let _ = fs::remove_dir_all(&work_dir);
         let _ = fs::remove_dir_all(&sib_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_macos_denied_subpath_cutout_blocks_reads_symlinks_and_parent_rename() {
+        use std::process::Command;
+
+        let home = std::env::var("HOME").expect("HOME set");
+        let root = std::env::temp_dir().join(format!(
+            "airlock-cutout-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let work_app = root.join("work/app");
+        let personal = root.join("personal");
+        let didge = personal.join("Didgeridoo");
+        let taxes = personal.join("taxes");
+        fs::create_dir_all(&work_app).unwrap();
+        fs::create_dir_all(&didge).unwrap();
+        fs::create_dir_all(&taxes).unwrap();
+        fs::write(work_app.join("ok.txt"), "WORK_OK").unwrap();
+        fs::write(didge.join("ok.txt"), "DIDGE_OK").unwrap();
+        fs::write(taxes.join("w2.txt"), "SUPER_SECRET_SSN").unwrap();
+        // Plant a symlink from an allowed sibling folder pointing into the sealed cutout.
+        std::os::unix::fs::symlink(taxes.join("w2.txt"), work_app.join("sneak.txt")).unwrap();
+
+        let spec = WorkspaceCageSpec {
+            worktree_path: root.clone(),
+            extra_allowed_paths: Vec::new(),
+            denied_subpaths: vec![taxes.clone()],
+            writable: true,
+            local_only: true,
+            home_dir: Some(PathBuf::from(&home)),
+            runtime_state_dirs: Vec::new(),
+            git_worktree_dir: None,
+            git_common_dir: None,
+            airlock_proxy_port: None,
+            daemon_loopback_port: None,
+        };
+        let sb = emit_workspace_seatbelt(&spec);
+
+        // 1. Owned standard children (`work/app` and `personal/Didgeridoo`) remain readable & writable.
+        let ok_read = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &sb, "/bin/cat"])
+            .arg(work_app.join("ok.txt"))
+            .output()
+            .unwrap();
+        assert!(ok_read.status.success(), "standard child work/app must be readable");
+        let ok_didge = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &sb, "/bin/cat"])
+            .arg(didge.join("ok.txt"))
+            .output()
+            .unwrap();
+        assert!(ok_didge.status.success(), "standard sibling personal/Didgeridoo must be readable");
+
+        // 2. Creating, writing, and deleting ordinary sibling files inside `personal/` still works!
+        let personal_note = personal.join("note.md");
+        let write_note = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &sb,
+                "/bin/sh",
+                "-c",
+                &format!(
+                    "echo hi > '{}' && rm '{}'",
+                    personal_note.display(),
+                    personal_note.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            write_note.status.success(),
+            "creating/removing sibling file inside intermediate ancestor `personal/` must still work: stderr={}",
+            String::from_utf8_lossy(&write_note.stderr)
+        );
+
+        // 3. Sealed cutout (`personal/taxes`) is kernel-denied for read, list, write, AND symlink!
+        let bad_read = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &sb, "/bin/cat"])
+            .arg(taxes.join("w2.txt"))
+            .output()
+            .unwrap();
+        assert!(!bad_read.status.success(), "sealed taxes/w2.txt read must fail (EPERM)");
+
+        let bad_ls = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &sb, "/bin/ls"])
+            .arg(&taxes)
+            .output()
+            .unwrap();
+        assert!(!bad_ls.status.success(), "sealed taxes dir listing must fail (EPERM)");
+
+        let bad_symlink = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &sb, "/bin/cat"])
+            .arg(work_app.join("sneak.txt"))
+            .output()
+            .unwrap();
+        assert!(
+            !bad_symlink.status.success(),
+            "symlink into sealed taxes/w2.txt must fail (EPERM)"
+        );
+
+        let bad_write = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &sb,
+                "/bin/sh",
+                "-c",
+                &format!("echo pwn > '{}'", taxes.join("pwn.txt").display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(!bad_write.status.success(), "write inside sealed taxes must fail (EPERM)");
+
+        // 4. Anti-smuggling lock: renaming `personal` -> `personal-2` MUST FAIL with EPERM!
+        let personal_renamed = root.join("personal-2");
+        let bad_mv = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &sb, "/bin/mv"])
+            .arg(&personal)
+            .arg(&personal_renamed)
+            .output()
+            .unwrap();
+        assert!(
+            !bad_mv.status.success(),
+            "renaming ancestor `personal` -> `personal-2` must be kernel-blocked!"
+        );
+        assert!(personal.is_dir(), "`personal` must still exist at original path");
+        assert!(!personal_renamed.exists(), "`personal-2` must not exist");
+
+        // 5. Anti-smuggling lock: renaming `taxes` itself MUST ALSO FAIL!
+        let taxes_renamed = personal.join("taxes-2");
+        let bad_mv_taxes = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &sb, "/bin/mv"])
+            .arg(&taxes)
+            .arg(&taxes_renamed)
+            .output()
+            .unwrap();
+        assert!(
+            !bad_mv_taxes.status.success(),
+            "renaming sealed cutout `taxes` must be kernel-blocked!"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

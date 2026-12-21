@@ -766,6 +766,7 @@ pub fn run_live_wall_tests_report(manifest: &TrustManifest) -> Result<WallReport
     let ws_spec = WorkspaceCageSpec {
         worktree_path: ws_a.clone(),
         extra_allowed_paths: Vec::new(),
+        denied_subpaths: Vec::new(),
         writable: true,
         local_only: true,
         home_dir: Some(PathBuf::from(&home)),
