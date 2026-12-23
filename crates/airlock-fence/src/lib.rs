@@ -6,7 +6,9 @@ pub mod proxy;
 pub mod workspace;
 
 pub use airlock_gate::{audit, ssrf};
-pub use host::{default_ambient_trust_toml, ensure_ambient_files, AirlockHost};
+pub use host::{
+    default_ambient_trust_toml, ensure_ambient_files, ensure_ambient_trust_toml, AirlockHost,
+};
 pub use proxy::{DomainDecision, DomainHoldMode, PendingDomainHold};
 pub use workspace::{
     build_workspace_bwrap_args, emit_workspace_seatbelt, WorkspaceCageSpec, AIRLOCK_PROXY_PORT_ENV,
