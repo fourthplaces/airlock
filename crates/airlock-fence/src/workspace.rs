@@ -40,6 +40,12 @@ pub struct WorkspaceCageSpec {
     pub airlock_proxy_port: Option<u16>,
     /// Loopback port of `mothershipd` (for `hook-gate` and `mothership mcp` IPC only).
     pub daemon_loopback_port: Option<u16>,
+    /// Optional private per-invocation temp directory; when set, global `/tmp` and
+    /// `/var/folders` are omitted from Seatbelt read/write allows.
+    pub temp_dir: Option<PathBuf>,
+    /// Opt-in flag allowing unrestricted outbound network when `local_only` is false
+    /// and `airlock_proxy_port` is `None`; otherwise fails closed.
+    pub allow_unrestricted_network: bool,
 }
 
 fn canon_best_effort(p: &Path) -> PathBuf {
@@ -109,10 +115,14 @@ pub fn emit_workspace_seatbelt(spec: &WorkspaceCageSpec) -> String {
         .iter()
         .map(|p| canon_best_effort(p))
         .collect();
+    let canon_temp = spec.temp_dir.as_deref().map(canon_best_effort);
 
     let mut stat_targets = vec![canon_wt.clone()];
     stat_targets.extend(canon_extras.iter().cloned());
     stat_targets.extend(canon_state_dirs.iter().cloned());
+    if let Some(ref td) = canon_temp {
+        stat_targets.push(td.clone());
+    }
     if let Some(ref g) = spec.git_worktree_dir {
         stat_targets.push(canon_best_effort(g));
     }
@@ -160,12 +170,15 @@ pub fn emit_workspace_seatbelt(spec: &WorkspaceCageSpec) -> String {
         "/private/var/db",
         "/private/var/select",
         "/private/etc",
-        "/private/tmp",
-        "/tmp",
-        "/private/var/folders",
-        "/var/folders",
     ] {
         let _ = writeln!(&mut out, "  (subpath \"{sub}\")");
+    }
+    if let Some(ref td) = canon_temp {
+        push_subpath(&mut out, td);
+    } else {
+        for sub in ["/private/tmp", "/tmp", "/private/var/folders", "/var/folders"] {
+            let _ = writeln!(&mut out, "  (subpath \"{sub}\")");
+        }
     }
     // Granted workspace + explicit extra folders ONLY
     push_subpath(&mut out, &canon_wt);
@@ -232,8 +245,13 @@ pub fn emit_workspace_seatbelt(spec: &WorkspaceCageSpec) -> String {
     }
     let _ = writeln!(&mut out, "  (regex #\"^/dev/ttys[0-9]+$\")");
     let _ = writeln!(&mut out, "  (regex #\"^/dev/pty[a-z][0-9a-f]$\")");
-    for sub in ["/dev/fd", "/tmp", "/private/tmp", "/private/var/folders", "/var/folders"] {
-        let _ = writeln!(&mut out, "  (subpath \"{sub}\")");
+    let _ = writeln!(&mut out, "  (subpath \"/dev/fd\")");
+    if let Some(ref td) = canon_temp {
+        push_subpath(&mut out, td);
+    } else {
+        for sub in ["/tmp", "/private/tmp", "/private/var/folders", "/var/folders"] {
+            let _ = writeln!(&mut out, "  (subpath \"{sub}\")");
+        }
     }
     for st in &canon_state_dirs {
         push_subpath(&mut out, st);
@@ -430,9 +448,11 @@ pub fn emit_workspace_seatbelt(spec: &WorkspaceCageSpec) -> String {
         }
         let _ = writeln!(&mut out, "(allow network-bind (local ip \"localhost:*\"))");
         let _ = writeln!(&mut out, "(allow network-inbound (local ip \"localhost:*\"))");
-    } else {
+    } else if spec.allow_unrestricted_network {
         // Standalone mode (no outer AirlockHost proxy): allow network while keeping full 1-folder FS wall.
         let _ = writeln!(&mut out, "(allow network-outbound network-bind network-inbound)");
+    } else if let Some(dp) = spec.daemon_loopback_port {
+        let _ = writeln!(&mut out, "(allow network-outbound (remote ip \"localhost:{dp}\"))");
     }
 
     out
@@ -456,8 +476,15 @@ pub fn build_workspace_bwrap_args(
         "--tmpfs".into(),
         "/tmp".into(),
     ];
-    if spec.local_only {
+    if spec.local_only || (spec.airlock_proxy_port.is_none() && !spec.allow_unrestricted_network) {
         args.push("--unshare-net".into());
+    }
+    if let Some(ref td) = spec.temp_dir {
+        let ct = canon_best_effort(td);
+        if ct.exists() {
+            let s = ct.to_string_lossy().to_string();
+            args.extend(["--bind".into(), s.clone(), s]);
+        }
     }
     // Hide `$HOME` with an empty tmpfs first, then bind ONLY the granted workspace + extra folders!
     if let Some(ref h) = spec.home_dir {
@@ -521,6 +548,8 @@ mod tests {
             git_common_dir: None,
             airlock_proxy_port: Some(54321),
             daemon_loopback_port: Some(4789),
+            temp_dir: None,
+            allow_unrestricted_network: false,
         };
         let sb = emit_workspace_seatbelt(&spec);
         assert!(sb.contains("(deny default)"));
@@ -607,6 +636,8 @@ mod tests {
                 git_common_dir: None,
                 airlock_proxy_port: Some(59999),
                 daemon_loopback_port: Some(4789),
+                temp_dir: None,
+                allow_unrestricted_network: false,
             };
             let sb = emit_workspace_seatbelt(&spec);
             let out = Command::new("/usr/bin/sandbox-exec")
@@ -653,6 +684,8 @@ mod tests {
             git_common_dir: None,
             airlock_proxy_port: None,
             daemon_loopback_port: None,
+            temp_dir: None,
+            allow_unrestricted_network: false,
         };
         let sb = emit_workspace_seatbelt(&spec);
         let ok_cat = Command::new("/usr/bin/sandbox-exec")
@@ -771,6 +804,8 @@ mod tests {
             git_common_dir: None,
             airlock_proxy_port: None,
             daemon_loopback_port: None,
+            temp_dir: None,
+            allow_unrestricted_network: false,
         };
         let sb = emit_workspace_seatbelt(&spec);
 

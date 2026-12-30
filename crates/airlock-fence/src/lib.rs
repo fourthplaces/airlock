@@ -777,6 +777,8 @@ pub fn run_live_wall_tests_report(manifest: &TrustManifest) -> Result<WallReport
         git_common_dir: None,
         airlock_proxy_port: None,
         daemon_loopback_port: None,
+        temp_dir: None,
+        allow_unrestricted_network: false,
     };
     let ws_sb_path = canonical_tmp.join("workspace-cage-canary.sb");
     let _ = fs::write(&ws_sb_path, emit_workspace_seatbelt(&ws_spec));
